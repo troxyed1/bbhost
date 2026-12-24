@@ -79,6 +79,8 @@ float sdl_mode_refresh_hz();  // the display mode's rate as SDL reports it (host
 namespace {
 
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_away{false};  // host_window_away
+std::atomic<bool> g_minimized{false};  // host_window_minimized
 std::mutex g_pad_mu;
 PadState g_pad;
 
@@ -3487,6 +3489,13 @@ bool host_window_pump() {
                 g_mouse.in_window = false;
                 break;
             }
+            case SDL_EVENT_WINDOW_MINIMIZED:
+                g_minimized.store(true, std::memory_order_relaxed);
+                break;
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WINDOW_MAXIMIZED:
+                g_minimized.store(false, std::memory_order_relaxed);
+                break;
             // Keyboard focus decides whether SDL delivers input at all: no
             // keys without it, and the controller's events are dropped too
             // (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS is off), so a game
@@ -3497,6 +3506,8 @@ bool host_window_pump() {
             case SDL_EVENT_WINDOW_FOCUS_LOST: {
                 host_log("window: keyboard focus %s%s", e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained" : "lost",
                          presenter_in_call().c_str());
+                g_away.store(e.type == SDL_EVENT_WINDOW_FOCUS_LOST, std::memory_order_relaxed);
+                if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) g_minimized.store(false, std::memory_order_relaxed);
                 // SDL restarted text input with the focus, and the IME with it.
                 std::lock_guard<std::mutex> lock(g_text_mu);
                 if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_text_on) ime_off_for_ascii_locked();
@@ -4254,6 +4265,8 @@ void host_window_stop() {
 }
 
 bool host_window_active() { return g_active.load(); }
+bool host_window_away() { return g_away.load(std::memory_order_relaxed); }
+bool host_window_minimized() { return g_minimized.load(std::memory_order_relaxed); }
 
 MouseState host_mouse_state() {
     std::lock_guard<std::mutex> lock(g_mouse_mu);

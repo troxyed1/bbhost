@@ -70,6 +70,11 @@ void host_window_stop();
 // when it is closed; at once without SDL.
 void host_window_error_box(const char* title, const char* text);
 bool host_window_active();
+// Whether the player has gone to another window: the game's lost the keyboard
+// or was minimized, and has not been given it back. Never before it first had
+// it, nor without a window. Any thread.
+bool host_window_away();
+bool host_window_minimized();  // the same for a minimized one
 
 // Snapshot of controller/keyboard state for scePad.
 PadState host_pad_state();

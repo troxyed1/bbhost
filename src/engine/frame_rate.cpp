@@ -6,6 +6,7 @@
 #include "engine/fg_pace.h"
 #include "engine/steady_pace.h"
 #include "engine/frame_clock.h"
+#include "engine/away_pace.h"
 #include "engine/uncapped_limit.h"
 #include "engine/frame_tick.h"
 #include "engine/sfx_schedule.h"
@@ -2023,6 +2024,56 @@ float pace_target() {
     return steady_pace::target_s(fg_pace::target_s(cap, g_fg_pace.pace.held_s), cap > 0.0f ? g_steady.pace.held_s : 0.0f);
 }
 
+// The target with the player in another window (engine/away_pace.h): switched
+// away from, or minimized, the game went on at its full rate, the GPU as busy
+// as in play for a picture nobody looks at.
+float away_target(float target) {
+    static const int fps = [] {
+        const char* e = std::getenv("BBHOST_AWAY_FPS");
+        return away_pace::rate(e && *e ? std::atoi(e) : 30);
+    }();
+    static bool was = false;
+    const float held = away_pace::target_s(target, host_window_away(), host_settings_ref().fixed_timestep, fps);
+    if (const bool is = held != target; is != was && (is || !host_window_away())) {
+        was = is;
+        if (is) host_log("frame rate: held to %d while the game is not the window in front (BBHOST_AWAY_FPS=0: not)", fps);
+        else host_log("frame rate: the window is in front again, the rate as before");
+    }
+    return held;
+}
+
+// While the window is minimized the game stands still, all but: a frame every
+// five seconds, which moves it by its longest step, 1/30 s, and tells the
+// watchdogs it lives. Nothing is presented then, and the GPU rests in place of
+// drawing frames for nobody - two device losses of an RX 9070 XT came
+// half a second and four seconds after a minimize, at a 60 fps cap. Not on a loading screen, which
+// goes on loading, nor with another player in this world, whose game goes on, nor
+// while a save is being written; and only 300 ms after the minimize, so a save
+// asked for just before gets that far.
+// BBHOST_AWAY_PAUSE=0: the away rate then, as behind another window.
+void away_hold(float target) {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_AWAY_PAUSE");
+        return !(e && e[0] == '0');
+    }();
+    static bool said = false;
+    static std::uint64_t since = 0;
+    if (!host_window_minimized()) {
+        since = 0;
+        if (said) host_log("frame rate: the window is back, the game goes on");
+        said = false;
+        return;
+    }
+    if (!on || !(target > 0.0f) || loading_screen_up() || host_world_others() > 0 || hle_save_writable_mounts() > 0) return;
+    const std::uint64_t now = host_clock_monotonic_ns();
+    if (!since) since = now;
+    if (now - since < 300'000'000ull) return;
+    if (!said) host_log("frame rate: the window is minimized: the game stands still until it is back (BBHOST_AWAY_PAUSE=0: not)");
+    said = true;
+    const std::uint64_t until = now + 5'000'000'000ull;
+    while (host_window_minimized() && host_clock_monotonic_ns() < until) host_sleep_us(5000);
+}
+
 // BBHOST_TEST_STEP_FPS=N (a test switch): every frame's step is exactly 1/N
 // whatever the frame took - what a machine running N frames a second gives
 // the game, at the speed this one manages (game time runs slower than real).
@@ -2331,7 +2382,10 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         note_main_frame_work(saved[5]);
         RealClock clock;
         g_fast_target = converted && (g_bench_uncapped || loading_fast_now());
-        const float target = pace_target();
+        const float own_target = pace_target();
+        const float target = away_target(own_target);
+        const bool away = target != own_target;  // the held paces learn nothing from a frame held for that
+        away_hold(own_target);
         const std::uint64_t wait_t0 = host_clock_monotonic_ns();
         sprj_flipper_update(f, clock, target);
         // The bottleneck meter (host/perf_meter.h): the limiter's wait and the
@@ -2340,8 +2394,8 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         const std::uint64_t waited_ns = waited_t1 - wait_t0;
         const float cap_fps = g_fast_target ? 0.0f : target > 0.0f ? 1.0f / target : !converted ? 30.0f : 0.0f;
         perf_meter_limiter(waited_ns, static_cast<std::uint64_t>(clock.spun_us) * 1000, cap_fps);
-        fg_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
-        steady_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
+        fg_pace_note(waited_t1, waited_ns, g_fast_target || away ? 0.0f : fg_cap_target());
+        steady_pace_note(waited_t1, waited_ns, g_fast_target || away ? 0.0f : fg_cap_target());
         // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h),
         // nor - to the draw pool's duty under its rule 1 - is its held rate a cap that holds the frame.
         const bool paced = g_steady.pace.holding();

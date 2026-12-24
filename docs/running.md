@@ -820,6 +820,13 @@ turned it on. `BBHOST_SOUND_CENSUS=1` (a test
 switch, at any rate) counts the sound thread's passes against the frames in
 the 300-flip report: how many frames began between one pass and the next.
 
+While another window is in front, the game is held to 30 fps
+(`BBHOST_AWAY_FPS=N`, 30-960; 0: its own rate), except with the Fixed timestep
+and on loading screens. While its window is minimized it stands still until it is
+back (`BBHOST_AWAY_PAUSE=0`: it goes on at the held rate), but loading screens
+go on, and so does the game with another player in this world. A game run at
+its own 30 is left as it is.
+
 `BBHOST_GAME_FPS=30|60|...|960|0` overrides the setting for a run (any rate
 from 30 to 960, 0 is Display-Limited), `BBHOST_UNCAPPED_FPS=N` sets Display-Limited's rate (30-960) whatever
 the display says, `BBHOST_TEST_REFRESH_HZ=<hz>` (a test switch, 20-1000) makes every refresh rate asked read
