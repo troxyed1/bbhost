@@ -308,6 +308,12 @@ where a garbled count used to hold the GPU until the system reset it
 larger dispatches in pieces of about that many workgroups, one after another,
 so that less of the card works at its densest step at once; it costs some frame
 rate, and whether it helps a card is not known.
+`BBHOST_STEADY_LOAD=32` (or up to 1024; experimental, off unless set) keeps a
+light compute load on the GPU beside the frames, so that its load rises from
+that and not from nothing. An RX 9070 XT at -150 mV, which lost the device in
+under a minute, ran more than five with 256, at about a third of the frame
+rate, and lost it again with 1024: whether the load or the lower frame rate
+held it is not known.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
