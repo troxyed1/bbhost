@@ -2220,10 +2220,13 @@ void fsr_frames_wait_locked() {
     }();
     constexpr std::uint64_t kNone = ~0ull;
     static std::uint64_t serials[3] = {kNone, kNone, kNone};  // the submissions of the last three evaluations
-    static std::uint64_t n = 0, over = 0, waited_us = 0;
+    static std::uint64_t n = 0, over = 0, asked = 0, waited_us = 0;
     std::uint64_t& oldest = serials[n % 3];
     bool first = false;
-    if (oldest != kNone && oldest < g.flushes && !host_gpu_wait_completed_quiet(oldest + 1, 0)) {
+    // Mostly seen done already; the driver is asked only when not (a call into the system on Windows, every frame).
+    const bool ask = oldest != kNone && oldest < g.flushes && g.completed_submits <= oldest;
+    asked += ask;
+    if (ask && !host_gpu_wait_completed_quiet(oldest + 1, 0)) {
         const std::uint64_t t0 = host_clock_monotonic_ns();
         if (on) wait_submission_locked(oldest);
         waited_us += (host_clock_monotonic_ns() - t0) / 1000;
@@ -2232,9 +2235,9 @@ void fsr_frames_wait_locked() {
     oldest = g.flushes;
     ++n;
     if (first || n == 1000 || n % 10000 == 0) {
-        host_log("upscaler: FSR had more than three frames queued on the GPU %llu times in %llu%s (%llu us in all)",
+        host_log("upscaler: FSR had more than three frames queued on the GPU %llu times in %llu%s (%llu us in all; the driver asked %llu times)",
                  static_cast<unsigned long long>(over), static_cast<unsigned long long>(n), on ? ", each time waiting for the oldest" : " (BBHOST_FSR_FRAMES=0: not waited for)",
-                 static_cast<unsigned long long>(waited_us));
+                 static_cast<unsigned long long>(waited_us), static_cast<unsigned long long>(asked));
     }
 }
 
