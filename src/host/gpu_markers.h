@@ -50,6 +50,39 @@ namespace gpu_markers {
 constexpr std::uint32_t kStarted = 0;         // top of the pipe before a draw or dispatch: its marker value
 constexpr std::uint32_t kFinishedBefore = 4;  // bottom of the pipe there: everything before it had finished
 constexpr std::uint32_t kOpReached = 8;       // top of the pipe before an op between draws: its sequence number
+constexpr std::uint32_t kUpscaleStarted = 12;   // top of the pipe before a step of the upscaling: upscale_word
+constexpr std::uint32_t kUpscaleFinished = 16;  // bottom of the pipe there: everything before that step had finished
+
+// The steps of the upscaling (upscale_pass.cpp), whose dispatches are recorded into the command buffer in place - the
+// upscaler's own by its vendor's library, which notes no op: without words of their own a loss in any of them reads as
+// one at the barrier after the last.
+enum class UpscaleStep : std::uint32_t { kNone = 0, kCapture, kMotion, kUpscaler, kSharpen, kEmbers, kEnd };
+constexpr const char* upscale_step_name(std::uint32_t step) {
+    constexpr const char* kNames[7] = {"(none)",       "the characters' capture", "the motion pass",     "the upscaler",
+                                       "the sharpening", "the embers' pass",        "the end of the upscaling"};
+    return step < 7 ? kNames[step] : "?";
+}
+// A step's word: the step in the low four bits, the upscaling's number above.
+constexpr std::uint32_t upscale_word(std::uint32_t frame, UpscaleStep step) { return frame << 4 | static_cast<std::uint32_t>(step); }
+
+// Where the GPU was in the upscaling, from the two words. `inside`: it had not come out of the upscaling it was last in:
+// the steps from `from` (everything before it had finished) to `to` (the last begun) hold the work it had not finished.
+struct UpscaleReading {
+    bool any = false, inside = false;
+    std::uint32_t frame = 0, from = 0, to = 0;
+};
+constexpr UpscaleReading read_upscale_words(std::uint32_t started, std::uint32_t finished) {
+    UpscaleReading r;
+    if (!started) return r;
+    r.any = true;
+    r.frame = started >> 4;
+    r.to = started & 15;
+    const std::uint32_t end = static_cast<std::uint32_t>(UpscaleStep::kEnd);
+    // The finished word of an earlier upscaling: this one's first step, or work before it, had not finished.
+    r.from = finished >> 4 == r.frame ? finished & 15 : static_cast<std::uint32_t>(UpscaleStep::kNone);
+    r.inside = r.from != end;
+    return r;
+}
 
 // An op the recorder replayed between draws: its kind (gpu::stream::Op), the
 // draw or dispatch marker value replayed before it, and up to three words.

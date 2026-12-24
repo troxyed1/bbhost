@@ -3259,6 +3259,8 @@ std::string depth_layouts_report();  // "" when off
 constexpr unsigned kGpuMarkSubmission = 3;
 void gpu_checkpoint(unsigned kind, std::uint64_t index);
 void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index);
+// A step of the upscaling begins in `cmd` (host/gpu_markers.h UpscaleStep): AMD's markers alone, in their window.
+void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::UpscaleStep step);
 // AMD's markers are written in what the command processor records now: their
 // window is open (host/gpu_markers.h Window - a loading screen's by default).
 // It changes only where a recording begins (gpu.cpp markers_window_locked,

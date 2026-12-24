@@ -2345,6 +2345,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         }
         last_flip = flip;
     }
+    static std::uint32_t mark_frame = 0;  // this upscaling's number in the GPU's progress markers
+    ++mark_frame;
     begin_recording_locked();
     target_direct_locked(scene, true);  // read, and the upscaler's picture put back into it
     target_direct_locked(depth, false);
@@ -2431,7 +2433,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     if (g_cam_noted && motion_mode != 0 && motion_pipeline_locked()) {
         if (capture_env()) capture_ready_locked();
         profile_begin_locked(&g_prof_motion);
+        gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kCapture);
         record_capture(cb, g_w, g_h);
+        gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kMotion);
         g_cap_map_view = g_cap.map.view;
         if (taa) {
             motion_params(taa_motion, g_w, g_h, g_cam_prev_ok, velo, velo_w, velo_h, velo_mode, whole);
@@ -2523,6 +2527,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     c.output = {g_output.image, g_output.view, VK_FORMAT_R16G16B16A16_SFLOAT,
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
+    gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kUpscaler);
     const bool ok = method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
                                             glow && glow->width == scene.width && glow->height == scene.height ? glow : nullptr, taa_motion,
@@ -2543,17 +2548,20 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // Sharpness: the sharpened picture goes on in its place.
     const float sharpness = test_view() ? 0.0f : sharpness_now();
     profile_begin_locked(&g_prof_sharpen);
+    gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kSharpen);
     // (The frame's particles stay as the upscaler gave them: record_sharp_mask.)
     const OwnImage* sharp_mask = sharpness > 0.0f && record_sharp_mask(cb, scene) ? &g_sharp_mask : nullptr;
     const OwnImage* picture_p = sharpness > 0.0f && record_rcas(cb, sharpness, sharp_mask) ? &g_sharp : &g_output;
     profile_end_locked();
     // The embers put back over it (record_embers), not in a test's view.
     profile_begin_locked(&g_prof_embers);
+    gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kEmbers);
     // (TAA has its own, in its pass: Numity1504's TAA form, kept out of its history.)
     if (glow && method != kUpscaleTaa && !test_view() && glow->width == scene.width && glow->height == scene.height &&
         record_embers(cb, *picture_p, scene, *glow))
         picture_p = &g_embers;
     profile_end_locked();
+    gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kEnd);
     const OwnImage& picture = *picture_p;
     g_picture_view = picture.view;
     // The plugins' render hooks on the final picture (plugin API 27): what

@@ -357,6 +357,21 @@ int main() {
         check(read_words(ended, ended).where == Where::kEnded && read_words(ended, ended).window == 1, "the step's end reads as one");
     }
 
+    // The upscaling's steps: words of their own, read back as where the GPU was in it.
+    {
+        check(kUpscaleStarted == 12 && kUpscaleFinished == 16, "the upscaling's words are dwords of their own");
+        check(!read_upscale_words(0, 0).any, "no upscaling begun");
+        const auto word = [](std::uint32_t frame, UpscaleStep step) { return upscale_word(frame, step); };
+        const auto n = [](UpscaleStep step) { return static_cast<std::uint32_t>(step); };
+        UpscaleReading r = read_upscale_words(word(7, UpscaleStep::kEnd), word(7, UpscaleStep::kEnd));
+        check(r.any && !r.inside && r.frame == 7, "a whole upscaling: outside it");
+        r = read_upscale_words(word(8, UpscaleStep::kEmbers), word(8, UpscaleStep::kUpscaler));
+        check(r.inside && r.frame == 8 && r.from == n(UpscaleStep::kUpscaler) && r.to == n(UpscaleStep::kEmbers),
+              "stopped between the upscaler and the embers");
+        r = read_upscale_words(word(9, UpscaleStep::kCapture), word(8, UpscaleStep::kEnd));
+        check(r.inside && r.frame == 9 && r.from == n(UpscaleStep::kNone), "the work before the first step had not finished");
+    }
+
     if (g_failures) {
         std::printf("gpu_markers_test: %d failures\n", g_failures);
         return 1;

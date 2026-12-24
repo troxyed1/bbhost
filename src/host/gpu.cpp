@@ -8483,6 +8483,30 @@ void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index)
     g.cmd_checkpoint(cmd, reinterpret_cast<void*>(static_cast<std::uintptr_t>((static_cast<std::uint64_t>(kind) << 56) | index)));
 }
 
+void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::UpscaleStep step) {
+    if (!g.cmd_buffer_marker || !markers_live()) return;
+    const std::uint32_t value = gpu_markers::upscale_word(frame, step);
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kUpscaleStarted, value);
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kUpscaleFinished, value);
+}
+
+// Where the upscaling's words were left, for a device-loss report.
+void report_upscale_words(std::uint32_t started, std::uint32_t finished) {
+    const gpu_markers::UpscaleReading r = gpu_markers::read_upscale_words(started, finished);
+    if (!r.any) return;
+    if (!r.inside) {
+        host_log("gpu: buffer marker: the GPU had finished the last upscaling it began (%u): it stopped outside it", r.frame);
+        return;
+    }
+    if (!r.from) {
+        host_log("gpu: buffer marker: the GPU had begun %s of upscaling %u, and not finished the work before its first step",
+                 gpu_markers::upscale_step_name(r.to), r.frame);
+        return;
+    }
+    host_log("gpu: buffer marker: the GPU stopped in upscaling %u: everything before %s had finished, and it had begun %s", r.frame,
+             gpu_markers::upscale_step_name(r.from), gpu_markers::upscale_step_name(r.to));
+}
+
 // A kGpuMarkSubmission mark's words: the submission and where in it.
 std::string submission_mark(std::uint64_t which) {
     static const char* const kWhere[4] = {"its vertex and index uploads (after its wait for their sparse binds)",
@@ -8802,6 +8826,10 @@ void report_checkpoints() {
         std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
         std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
         report_marker_words(started, finished, reached, true);
+        std::uint32_t up_started = 0, up_finished = 0;
+        std::memcpy(&up_started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kUpscaleStarted, 4);
+        std::memcpy(&up_finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kUpscaleFinished, 4);
+        report_upscale_words(up_started, up_finished);
         return;
     }
     auto get_data = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(g.device, "vkGetQueueCheckpointDataNV"));
