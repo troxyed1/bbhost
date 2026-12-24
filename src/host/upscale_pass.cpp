@@ -61,6 +61,7 @@
 #include "hle/modules.h"
 #include "host/framegen.h"
 #include "engine/render_scale.h"
+#include "core/host_clock.h"
 #include "host/gpu_internal.h"
 #include "host/shaders/camera_motion.spv.h"
 #include "host/shaders/capture_motion_frag.spv.h"
@@ -2203,6 +2204,39 @@ void upscale_velo_copy_locked(RtImage& velo) {
 
 namespace {
 
+// AMD's FSR keeps what an evaluation uses - its descriptor sets, its constants,
+// the views of the images it is handed - for four of them and no more
+// (FFX_MAX_QUEUED_FRAMES; its Vulkan backend destroys the views of the third
+// one back as it ends an evaluation), whatever frames in flight it is told of.
+// The host counts submissions, sixteen: with few of them a frame, uncapped,
+// that is more frames than FSR keeps, and the GPU would read views already
+// destroyed. So the evaluation three back has run before the next is recorded.
+// BBHOST_FSR_FRAMES=0: no wait, only counted.
+void fsr_frames_wait_locked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_FSR_FRAMES");
+        return !(e && e[0] == '0');
+    }();
+    constexpr std::uint64_t kNone = ~0ull;
+    static std::uint64_t serials[3] = {kNone, kNone, kNone};  // the submissions of the last three evaluations
+    static std::uint64_t n = 0, over = 0, waited_us = 0;
+    std::uint64_t& oldest = serials[n % 3];
+    bool first = false;
+    if (oldest != kNone && oldest < g.flushes && !host_gpu_wait_completed_quiet(oldest + 1, 0)) {
+        const std::uint64_t t0 = host_clock_monotonic_ns();
+        if (on) wait_submission_locked(oldest);
+        waited_us += (host_clock_monotonic_ns() - t0) / 1000;
+        first = !over++;
+    }
+    oldest = g.flushes;
+    ++n;
+    if (first || n == 1000 || n % 10000 == 0) {
+        host_log("upscaler: FSR had more than three frames queued on the GPU %llu times in %llu%s (%llu us in all)",
+                 static_cast<unsigned long long>(over), static_cast<unsigned long long>(n), on ? ", each time waiting for the oldest" : " (BBHOST_FSR_FRAMES=0: not waited for)",
+                 static_cast<unsigned long long>(waited_us));
+    }
+}
+
 bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow, HookFrame& hf) {
     const int method = upscaler_method();
     // Frame generation with no upscaler running (Upscaling off, or one this
@@ -2529,6 +2563,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
     gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kUpscaler);
+    if (method == 2) fsr_frames_wait_locked();  // (FSR 3 and FSR 4)
     fsr_dispatch::begin();
     const bool ok = method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
