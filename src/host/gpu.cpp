@@ -468,6 +468,22 @@ bool gpu_has_backlog() {
     return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS && v < g_sub_before_last;  // (a lost device's: an error, or all ones)
 }
 
+// BBHOST_SUBMIT_FRAMES=1 (experimental): jobs handed over as one end with the
+// job a frame ends in. A merged submission's work is only seen done at its end,
+// so a frame ending inside one completes late, by however much of the next
+// frame went with it - a different amount each time. Keyed by the timeline's
+// value the frame needs, which is its last job's serial + 1.
+const bool g_submit_by_frame = [] {
+    const char* e = std::getenv("BBHOST_SUBMIT_FRAMES");
+    return e && e[0] == '1';
+}();
+std::atomic<std::uint64_t> g_frame_ends[64];
+std::atomic<std::uint64_t> g_sub_frame_cuts{0};
+std::atomic<std::uint64_t> g_sub_why[4] = {};  // gathers over at their time, for someone waiting, the GPU catching up, full or a frame's end
+bool ends_frame(const SubmitJob& j) {
+    return g_submit_by_frame && j.serial != ~0ull && g_frame_ends[(j.serial + 1) % 64].load(std::memory_order_acquire) == j.serial + 1;
+}
+
 // BBHOST_SLOT_FENCES=0 (experimental): with the timeline semaphore, a game
 // submission carries no fence of its own - the timeline's value says the same
 // - so nothing is signalled, reset and, for merged jobs, submitted for it.
@@ -556,7 +572,8 @@ void submit_thread() {
             jobs[n++] = g_sub_jobs.front();
             g_sub_jobs.pop_front();
             if (merge_candidate(jobs[0])) {
-                while (n < g_submit_merge && !g_sub_jobs.empty() && merge_candidate(g_sub_jobs.front()) && !g_sub_jobs.front().wait) {
+                while (n < g_submit_merge && !ends_frame(jobs[n - 1]) && !g_sub_jobs.empty() && merge_candidate(g_sub_jobs.front()) &&
+                       !g_sub_jobs.front().wait) {
                     jobs[n++] = g_sub_jobs.front();
                     g_sub_jobs.pop_front();
                 }
@@ -565,12 +582,14 @@ void submit_thread() {
             if (g_submit_gather_us && n < g_submit_merge && merge_candidate(jobs[0]) && g_sub_jobs.empty() && g_timeline_on.load(std::memory_order_relaxed)) {
                 const std::uint64_t t0 = host_clock_monotonic_ns(), until = t0 + g_submit_gather_us * 1000ull;
                 bool more = true;
-                while (more && n < g_submit_merge) {
+                int why = 3;
+                while (more && n < g_submit_merge && !ends_frame(jobs[n - 1])) {
                     lk.unlock();
                     for (int i = 0; i < 64; ++i) _mm_pause();
-                    more = !g_sub_urgent.load(std::memory_order_acquire) && host_clock_monotonic_ns() < until && gpu_has_backlog();
+                    why = g_sub_urgent.load(std::memory_order_acquire) ? 1 : host_clock_monotonic_ns() >= until ? 0 : !gpu_has_backlog() ? 2 : 3;
+                    more = why == 3;
                     lk.lock();
-                    while (n < g_submit_merge && !g_sub_jobs.empty()) {
+                    while (n < g_submit_merge && !g_sub_jobs.empty() && !ends_frame(jobs[n - 1])) {
                         if (!merge_candidate(g_sub_jobs.front()) || g_sub_jobs.front().wait) {
                             more = false;
                             break;
@@ -579,6 +598,7 @@ void submit_thread() {
                         g_sub_jobs.pop_front();
                     }
                 }
+                add_relaxed_counter(g_sub_why[why]);
                 add_relaxed_counter(g_sub_gathers);
                 add_relaxed_counter(g_sub_gather_ns, host_clock_monotonic_ns() - t0);
             }
@@ -594,6 +614,7 @@ void submit_thread() {
         }
         note_queue_submission(jobs[n - 1].serial);
         add_relaxed_counter(g_sub_jobs_done, n);
+        if (ends_frame(jobs[n - 1])) add_relaxed_counter(g_sub_frame_cuts);
         add_relaxed_counter(g_sub_queue_submits);
         std::lock_guard<std::mutex> lk(g_sub_mu);
         g_sub_busy = false;
@@ -1618,14 +1639,17 @@ std::string submit_thread_report() { return submit_thread_report_impl(); }
 std::string submit_merge_report() {
     if (!g_sub_running) return {};
     const std::uint64_t jobs = g_sub_jobs_done.load(std::memory_order_relaxed), subs = g_sub_queue_submits.load(std::memory_order_relaxed);
-    char buf[320];
+    char buf[640];
     std::snprintf(buf, sizeof(buf), "submissions: %llu jobs in %llu queue submissions, %llu merged into an earlier one (BBHOST_SUBMIT_MERGE=%u), "
-                  "%llu fence-only; %s; gathered (BBHOST_SUBMIT_GATHER=%u) %llu times, %.1f ms", static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs),
+                  "%llu fence-only; %s; gathered (BBHOST_SUBMIT_GATHER=%u) %llu times, %.1f ms; %llu ended with a frame (BBHOST_SUBMIT_FRAMES); gathers over at the time %llu, awaited %llu, GPU catching up %llu, full or frame end %llu", static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs),
                   static_cast<unsigned long long>(g_sub_jobs_merged.load(std::memory_order_relaxed)), g_submit_merge,
                   static_cast<unsigned long long>(g_sub_fence_submits.load(std::memory_order_relaxed)),
                   slot_fences() ? "a fence each" : "no fence each (BBHOST_SLOT_FENCES=0)", g_submit_gather_us,
                   static_cast<unsigned long long>(g_sub_gathers.load(std::memory_order_relaxed)),
-                  static_cast<double>(g_sub_gather_ns.load(std::memory_order_relaxed)) / 1e6);
+                  static_cast<double>(g_sub_gather_ns.load(std::memory_order_relaxed)) / 1e6,
+                  static_cast<unsigned long long>(g_sub_frame_cuts.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_sub_why[0].load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_sub_why[1].load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_sub_why[2].load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_sub_why[3].load(std::memory_order_relaxed)));
     return buf;
 }
 
@@ -11979,6 +12003,11 @@ void host_gpu_wait_submitted(std::uint64_t ticket) {
         return;
     }
     g_sub_idle.wait(lk, [ticket] { return g_sub_submitted.load(std::memory_order_acquire) >= ticket; });
+}
+
+void host_gpu_note_frame_end(std::uint64_t need) {
+    if (!g_submit_by_frame || !need || need == ~0ull) return;
+    g_frame_ends[need % 64].store(need, std::memory_order_release);
 }
 
 void host_gpu_wait_work_submitted(std::uint64_t need) {

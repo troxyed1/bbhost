@@ -2242,6 +2242,23 @@ void fsr_frames_wait_locked() {
     }
 }
 
+// The scene into the upscaler's picture by a linear blit, both left as the
+// upscaler leaves them (BBHOST_UPSCALE_IDLE=0).
+bool blit_scene_locked(VkCommandBuffer cb, RtImage& scene) {
+    barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.srcOffsets[1] = {static_cast<std::int32_t>(g_w), static_cast<std::int32_t>(g_h), 1};
+    r.dstOffsets[1] = {static_cast<std::int32_t>(g_ow), static_cast<std::int32_t>(g_oh), 1};
+    vkCmdBlitImage(cb, scene.image, VK_IMAGE_LAYOUT_GENERAL, g_output.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_LINEAR);
+    barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    return true;
+}
+
 bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow, HookFrame& hf) {
     const int method = upscaler_method();
     // Frame generation with no upscaler running (Upscaling off, or one this
@@ -2334,27 +2351,25 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                          method == 1 ? "DLAA" : method == kUpscaleTaa ? "TAA" : "FSR native AA", g_w, g_h, static_cast<int>(scene.format), static_cast<int>(depth.format));
         }
     }
-    // Outside the game's world - a loading screen, the title - frames go by as
-    // fast as the machine makes them, hundreds a second, each upscaled though
-    // little of it is seen: there BBHOST_UPSCALE_IDLE_FPS=<n> (experimental, off
-    // unless set) upscales at most n of them a second, and the others show the
-    // last picture made. The loaders, which step once a frame, run on as fast.
+    // Outside the game's world - a loading screen, the title - little of the
+    // picture is the scene's, and the GPU, otherwise near idle, is hit by the
+    // upscaler's work alone hundreds of times a second. BBHOST_UPSCALE_IDLE=0
+    // (experimental): there the scene goes to the output size by a blit. The
+    // upscaler starts over, with no history, when the world is up.
+    static const bool idle_off = [] {
+        const char* e = std::getenv("BBHOST_UPSCALE_IDLE");
+        return e && e[0] == '0';
+    }();
+    const bool plain = idle_off && scaled && method != kUpscaleTaa && !loading_in_world() && !framegen_active() && !render_hooks_on();
     {
-        static const std::uint64_t idle_ns = [] {
-            const char* e = std::getenv("BBHOST_UPSCALE_IDLE_FPS");
-            const long n = e ? std::strtol(e, nullptr, 10) : 0;
-            return n > 0 ? 1000000000ull / static_cast<std::uint64_t>(std::clamp(n, 30l, 1000l)) : 0ull;
-        }();
-        static std::uint64_t last_ns = 0, left_out = 0;
-        if (idle_ns && scaled && g_output_ready && !remade && !loading_in_world() && !framegen_active() && !render_hooks_on()) {
-            const std::uint64_t now = host_clock_monotonic_ns();
-            if (now - last_ns < idle_ns) {
-                if (left_out++ == 0) host_log("upscaler: outside the world at most %llu frames a second are upscaled (BBHOST_UPSCALE_IDLE_FPS)",
-                                              static_cast<unsigned long long>(1000000000ull / idle_ns));
-                return true;
-            }
-            last_ns = now;
-        }
+        static bool was = false;
+        static std::uint64_t blits = 0;
+        if (plain) ++blits;
+        if (plain != was && idle_off)
+            host_log("upscaler: %s (BBHOST_UPSCALE_IDLE=0; %llu frames so far without it)",
+                     plain ? "outside the world, the scene goes to the output size by a blit" : "in the world, upscaling again",
+                     static_cast<unsigned long long>(blits));
+        was = plain;
     }
     if (!depth_view_locked(depth)) return false;
 
@@ -2591,9 +2606,10 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
     gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kUpscaler);
-    if (method == 2) fsr_frames_wait_locked();  // (FSR 3 and FSR 4)
-    fsr_dispatch::begin();
-    const bool ok = method == kUpscaleTaa
+    if (method == 2 && !plain) fsr_frames_wait_locked();  // (FSR 3 and FSR 4)
+    if (!plain) fsr_dispatch::begin();
+    const bool ok = plain ? blit_scene_locked(cb, scene)
+                    : method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
                                             glow && glow->width == scene.width && glow->height == scene.height ? glow : nullptr, taa_motion,
                                             taa_velo, (framegen_active() || show_motion() > 0.0f || check_motion() > 0.0f) && !hooks_motion)
@@ -2603,7 +2619,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     ::run_forget_recorded_locked();
     if (!ok) return false;
     g_output.initialised = true;
-    g_reset = false;
+    g_reset = plain;  // (a blit leaves the upscaler no history)
     if (framegen_active()) note_frame_generation(cb, hooks_motion, jitter_x, jitter_y, c.motion_scale);
     // (The tests: the motion, or its check, in the picture's place.)
     if (const float px = show_motion(); px > 0.0f) record_test_pass(cb, g_view_pass, {g_motion.view}, px);

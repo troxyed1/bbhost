@@ -196,9 +196,9 @@ constexpr std::uint32_t kStageSlots = 2;      // VS + PS descriptor sets per dra
 // frame in the world - so 8 let it run less than a frame ahead of the GPU: on
 // the laptop it waited 1.1-1.9 s of every 5 s for a slot in heavy views, and
 // the frame rate fell to 53-56 there. 16: 6-10 ms, 60 fps (2026-10-04).
-// Room for 24, taken only when BBHOST_GPU_SLOTS asks: submissions gathered eight
-// at a time (BBHOST_SUBMIT_GATHER) then have one group running and two behind it.
-constexpr int kSlots = 24;
+// Room for 32, taken only when BBHOST_GPU_SLOTS asks: submissions gathered a frame
+// at a time (BBHOST_SUBMIT_GATHER, about eleven) then have one running and two behind it.
+constexpr int kSlots = 32;
 constexpr int kSlotsDefault = 16;
 // Upload staging's chunk size: 64 MiB, BBHOST_STAGING_CHUNK_MB=<4..64> smaller
 // (each chunk given back in play is one vkFreeMemory, which on an RTX 4070

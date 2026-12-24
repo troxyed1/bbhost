@@ -156,9 +156,46 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
     }
 }
 
+// BBHOST_FLIP_PACE=1: every five seconds, how even the flips' intervals were.
+void note_flip_pace() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_FLIP_PACE");
+        return e && e[0] == '1';
+    }();
+    if (!on) return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    static std::vector<float> ms;
+    static std::uint64_t start = 0, last = 0;
+    const std::uint64_t now = host_clock_monotonic_ns();
+    if (last) ms.push_back(static_cast<float>(now - last) / 1e6f);
+    last = now;
+    if (!start) start = now;
+    if (now - start < 5000000000ull || ms.size() < 100) return;
+    std::vector<float> sorted = ms;
+    std::sort(sorted.begin(), sorted.end());
+    const std::size_t n = sorted.size();
+    const float mid = sorted[n / 2];
+    // The slow ones, and how many flips lie from one to the next, commonly.
+    std::size_t slow = 0, prev = 0;
+    std::vector<std::size_t> gaps;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ms[i] <= 1.5f * mid) continue;
+        if (slow++) gaps.push_back(i - prev);
+        prev = i;
+    }
+    std::sort(gaps.begin(), gaps.end());
+    host_log("flip pace: %zu flips, ms p1 %.2f p50 %.2f p95 %.2f p99 %.2f p99.9 %.2f max %.2f; %zu over 1.5 x p50, %zu flips apart (median)", n,
+             sorted[n / 100], mid, sorted[n * 95 / 100], sorted[n * 99 / 100], sorted[n * 999 / 1000], sorted[n - 1], slow,
+             gaps.empty() ? std::size_t{0} : gaps[gaps.size() / 2]);
+    ms.clear();
+    start = now;
+}
+
 }  // namespace
 
 void frame_stats_on_flip() {
+    note_flip_pace();
     gxvk_lists::flip_seen(host_clock_monotonic_ns());  // the draw pool's duty's frames' evenness (host/gxvk_rest.h), always
     perf_meter_flip();  // the bottleneck meter's intervals (host/perf_meter.h), with or without frame statistics
     render_queue_flip(static_cast<std::uint32_t>(hle_video_flip_count()), frame_rate_limit_fps());  // the cut's choice, BBHOST_RQ_CENSUS
