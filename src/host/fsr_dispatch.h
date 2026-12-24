@@ -14,7 +14,8 @@
 // BBHOST_FSR_DAMP=<groups>[:<turns>][@<dispatch>[,<dispatch>...]] (experimental, off by default): a light
 // piece of arithmetic (host/shaders/steady_load.comp) is dispatched just ahead
 // of each of FSR's dispatches of kDampFrom groups or more (or of those of
-// these numbers in each evaluation), with nothing
+// these numbers in each evaluation; ';<groups>[:<turns>]' after that gives
+// the other large ones a lighter piece), with nothing
 // between the two: its waves hold a few of each unit's slots while FSR's run,
 // so that FSR's densest arithmetic fills less of the card at once. Two losses
 // read with a marker on each dispatch, at -150 mV, were both in the same one,
@@ -42,9 +43,11 @@ constexpr std::uint32_t piece_rows(std::uint32_t x, std::uint32_t y, std::uint32
 }
 
 constexpr std::uint32_t kDampFrom = 1000;
+constexpr std::uint32_t kRestFrom = 2000;  // (a smaller one is over before the light one is)
 struct Damp {
     std::uint64_t only = 0;  // these dispatches of an evaluation (bit n - 1: number n, up to 64), 0: by their size
     std::uint32_t from = kDampFrom;         // ahead of dispatches of this many groups (the tests: fewer)
+    std::uint32_t rest_groups = 0, rest_turns = 100;  // ahead of the others of kRestFrom groups or more (after a ';')
     std::uint32_t groups = 0, turns = 200;  // (200 turns of 256 groups: a guess of some 30 us alone on an RX 9070 XT)
 };
 Damp damp_of(const char* e);
