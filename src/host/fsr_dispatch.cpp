@@ -1,5 +1,6 @@
 #include "host/fsr_dispatch.h"
 
+#include "host/shaders/steady_load.spv.h"
 #include "log.h"
 
 #include <atomic>
@@ -17,6 +18,13 @@ PFN_vkCmdDispatchIndirect g_indirect = nullptr;
 PFN_vkCmdDispatchBase g_base = nullptr;
 PFN_vkCmdPipelineBarrier g_barrier = nullptr;
 std::uint32_t g_pieces = 0;
+PFN_vkCmdBindPipeline g_bind = nullptr;
+PFN_vkCmdPushConstants g_push = nullptr;
+Damp g_damp;
+VkPipeline g_damp_pipeline = VK_NULL_HANDLE;
+VkPipelineLayout g_damp_layout = VK_NULL_HANDLE;
+VkPipeline g_bound = VK_NULL_HANDLE;  // FSR's own, bound last (one thread at a time records)
+std::atomic<std::uint64_t> g_damped{0};
 Marker g_marker = nullptr;
 // A pipeline was made whose flags could not be given the base's: no dispatch is made in pieces from then on.
 std::atomic<bool> g_whole{false};
@@ -39,6 +47,56 @@ void mark(VkCommandBuffer cmd, std::uint32_t x, std::uint32_t y, std::uint32_t z
     g_marker(cmd, g_seq);
 }
 
+bool make_damp(VkDevice device) {
+    const auto module_of = reinterpret_cast<PFN_vkCreateShaderModule>(g_next(device, "vkCreateShaderModule"));
+    const auto drop = reinterpret_cast<PFN_vkDestroyShaderModule>(g_next(device, "vkDestroyShaderModule"));
+    const auto layout_of = reinterpret_cast<PFN_vkCreatePipelineLayout>(g_next(device, "vkCreatePipelineLayout"));
+    if (!module_of || !drop || !layout_of || !g_bind || !g_push) return false;
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (layout_of(device, &pli, nullptr, &g_damp_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = sizeof(k_steady_load_spv);
+    smi.pCode = k_steady_load_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (module_of(device, &smi, nullptr, &module) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module;
+    ci.stage.pName = "main";
+    ci.layout = g_damp_layout;
+    const bool ok = g_create(device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_damp_pipeline) == VK_SUCCESS;
+    drop(device, module, nullptr);
+    return ok;
+}
+
+// The light one, and FSR's pipeline bound again: a pipeline leaves the
+// descriptor sets as they are, and AMD's backend pushes no constants.
+void damp(VkCommandBuffer cmd) {
+    if (!g_bound) return;
+    struct Push {
+        std::uint64_t sink = 0;  // never written (steady_load.comp)
+        std::uint32_t turns = 0, upscaling = 0;
+    } push;
+    push.turns = g_damp.turns;
+    g_bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_damp_pipeline);
+    g_push(cmd, g_damp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    g_dispatch(cmd, g_damp.groups, 1, 1);
+    g_bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_bound);
+    g_damped.fetch_add(1, std::memory_order_relaxed);
+}
+
+VKAPI_ATTR void VKAPI_CALL cmd_bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    if (point == VK_PIPELINE_BIND_POINT_COMPUTE) g_bound = pipeline;
+    g_bind(cmd, point, pipeline);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std::uint32_t n, const VkComputePipelineCreateInfo* infos,
                                                 const VkAllocationCallbacks* alloc, VkPipeline* out) {
     std::vector<VkComputePipelineCreateInfo> own(infos, infos + n);
@@ -59,6 +117,7 @@ VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer cmd, std::uint32_t x, st
                  rows < y ? (", in " + std::to_string(std::uint64_t{(y + rows - 1) / rows} * z) + " pieces").c_str() : "");
     if (rows >= y) {
         mark(cmd, x, y, z, 0, y);
+        if (g_damp_pipeline && std::uint64_t{x} * y * z >= g_damp.from) damp(cmd);
         g_dispatch(cmd, x, y, z);
         return;
     }
@@ -92,6 +151,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(VkDevice device, c
     if (!std::strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&get_device_proc_addr);
     if (!std::strcmp(name, "vkCmdDispatch")) return reinterpret_cast<PFN_vkVoidFunction>(&cmd_dispatch);
     if (!std::strcmp(name, "vkCmdDispatchIndirect")) return reinterpret_cast<PFN_vkVoidFunction>(&cmd_dispatch_indirect);
+    if (g_damp_pipeline && !std::strcmp(name, "vkCmdBindPipeline")) return reinterpret_cast<PFN_vkVoidFunction>(&cmd_bind_pipeline);
     if (g_pieces && !std::strcmp(name, "vkCreateComputePipelines")) return reinterpret_cast<PFN_vkVoidFunction>(&create_pipelines);
     return real;
 }
@@ -107,8 +167,8 @@ std::uint32_t pieces_asked() {
     return groups;
 }
 
-PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std::uint32_t pieces, Marker marker) {
-    if (!pieces && !marker) return next;
+PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std::uint32_t pieces, Marker marker, Damp damp) {
+    if (!pieces && !marker && !damp.groups) return next;
     g_next = next;
     g_create = reinterpret_cast<PFN_vkCreateComputePipelines>(next(device, "vkCreateComputePipelines"));
     g_dispatch = reinterpret_cast<PFN_vkCmdDispatch>(next(device, "vkCmdDispatch"));
@@ -118,6 +178,14 @@ PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std:
     if (!g_create || !g_dispatch || !g_indirect || !g_barrier) return next;
     g_pieces = g_base ? pieces : 0;
     g_marker = marker;
+    g_bind = reinterpret_cast<PFN_vkCmdBindPipeline>(next(device, "vkCmdBindPipeline"));
+    g_push = reinterpret_cast<PFN_vkCmdPushConstants>(next(device, "vkCmdPushConstants"));
+    g_damp = damp;
+    if (damp.groups) {
+        if (!make_damp(device)) g_damp_pipeline = VK_NULL_HANDLE;
+        host_log("fsr: dispatches of %u groups or more %s %u groups of light arithmetic, %u turns, beside them (BBHOST_FSR_DAMP, experimental)",
+                 damp.from, g_damp_pipeline ? "have" : "could not be given", damp.groups, damp.turns);
+    }
     if (g_pieces)
         host_log("fsr: dispatches of more than %u groups are made in pieces, one after another (BBHOST_FSR_PIECES, experimental)", g_pieces);
     else if (pieces)
@@ -125,11 +193,29 @@ PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std:
     return &get_device_proc_addr;
 }
 
+Damp damp_of(const char* e) {
+    Damp d;
+    if (!e || !*e) return d;
+    char* end = nullptr;
+    const long n = std::strtol(e, &end, 10);
+    const long t = *end == ':' ? std::strtol(end + 1, nullptr, 10) : 0;
+    if (n <= 0) return d;
+    d.groups = static_cast<std::uint32_t>(std::min(n, 4096l));
+    if (t > 0) d.turns = static_cast<std::uint32_t>(std::min(t, 10000l));
+    return d;
+}
+Damp damp_asked() {
+    static const Damp d = damp_of(std::getenv("BBHOST_FSR_DAMP"));
+    return d;
+}
+
+std::uint64_t damped() { return g_damped.load(std::memory_order_relaxed); }
 std::uint64_t in_pieces() { return g_split.load(std::memory_order_relaxed); }
 
 void begin() {
     if (g_number && g_told < 2) ++g_told;
     ++g_evaluation;
+    g_bound = VK_NULL_HANDLE;
     g_number = 0;
 }
 

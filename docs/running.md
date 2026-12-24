@@ -308,6 +308,8 @@ where a garbled count used to hold the GPU until the system reset it
 larger dispatches in pieces of about that many workgroups, one after another,
 so that less of the card works at its densest step at once; it costs some frame
 rate, and whether it helps a card is not known.
+`BBHOST_FSR_DAMP=256` (experimental, off unless set, AMD cards) runs a little
+light arithmetic beside each of FSR's larger dispatches, for the same reason.
 `BBHOST_STEADY_LOAD=32` (or up to 1024; experimental, off unless set) keeps a
 light compute load on the GPU beside the frames, so that its load rises from
 that and not from nothing. An RX 9070 XT at -150 mV, which lost the device in

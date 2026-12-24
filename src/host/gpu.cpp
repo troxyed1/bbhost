@@ -6180,7 +6180,8 @@ bool init_locked() {
         // AMD's FSR on an AMD card: its dispatches in pieces, or with progress markers, when asked for (host/fsr_dispatch.h).
         PFN_vkGetDeviceProcAddr procs = vkGetDeviceProcAddr;
         if (g.vendor_id == 0x1002)
-            procs = fsr_dispatch::hook(g.device, procs, fsr_dispatch::pieces_asked(), std::getenv("BBHOST_GPU_CHECKPOINTS") || std::getenv("BBHOST_UPSCALE_MARKERS") ? gpu_fsr_marker : nullptr);
+            procs = fsr_dispatch::hook(g.device, procs, fsr_dispatch::pieces_asked(), std::getenv("BBHOST_GPU_CHECKPOINTS") || std::getenv("BBHOST_UPSCALE_MARKERS") ? gpu_fsr_marker : nullptr,
+                                       fsr_dispatch::damp_asked());
         upscaler_attach(g.instance, g.phys, g.device, kSlots + 2, procs);
     }
     if (dr == VK_SUCCESS && g.has_push_descriptor) {

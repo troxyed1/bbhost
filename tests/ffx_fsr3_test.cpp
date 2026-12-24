@@ -15,6 +15,7 @@
 // error fails it too.
 //   ffx_fsr3_test LIBRARY           exit 77 without a Vulkan device
 //   ffx_fsr3_test LIBRARY pieces    the same with FSR's dispatches made in pieces (host/fsr_dispatch.h)
+//   ffx_fsr3_test LIBRARY damp      the same with a light dispatch ahead of the large ones
 #include <vulkan/vulkan.h>
 
 #include "ffx_api.h"
@@ -425,6 +426,16 @@ int main(int argc, char** argv) {
         g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, 64, [](VkCommandBuffer, std::uint32_t) {});
     }
 
+    // `damp`: a light dispatch ahead of each one of kDampFrom groups or more.
+    const bool damp = argc > 2 && !std::strcmp(argv[2], "damp");
+    if (damp) {
+        using fsr_dispatch::damp_of;
+        check(!damp_of(nullptr).groups && !damp_of("0").groups && damp_of("256").groups == 256 && damp_of("64:50").turns == 50, "its setting");
+        fsr_dispatch::Damp d = damp_of("4:2");
+        d.from = 64;  // (a picture this size has none larger)
+        g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, 0, nullptr, d);
+    }
+
     // One run: a context, 64 frames, FSR's picture after the first and after the last; the jitter handed to FSR times
     // `sign` (the picture is always drawn with it as it is).
     const std::uint32_t phases = static_cast<std::uint32_t>(std::ceil(8.0 * (double(ow) / rw) * (double(ow) / rw)));
@@ -688,6 +699,7 @@ int main(int argc, char** argv) {
         vkDestroyBuffer(vk.device, b->buffer, nullptr);
         vkFreeMemory(vk.device, b->memory, nullptr);
     }
+    if (damp) check(fsr_dispatch::damped() > 0, "dispatches had the light one ahead");
     if (pieces) check(fsr_dispatch::in_pieces() > 0, "dispatches were made in pieces");
     vkDestroyDevice(vk.device, nullptr);
     if (messenger) {
