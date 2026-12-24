@@ -304,6 +304,10 @@ anything else. bbhost keeps one wrong value from costing the whole session
 where it can: the game's compute shaders leave a loop after 262,144 turns,
 where a garbled count used to hold the GPU until the system reset it
 (`BBHOST_LOOP_GUARD=0` takes the bound away, another number sets it).
+`BBHOST_STEADY_LOAD=128` (or up to 1024; experimental, off unless set) keeps a
+light compute load on the GPU beside the frames, so that its load rises from
+that and not from nothing; it costs some frame rate and power, and whether it
+helps a card is not known.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one

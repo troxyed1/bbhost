@@ -36,6 +36,7 @@
 #include "host/shadow_copy_order.h"
 #include "host/staged_rings.h"
 #include "host/shaders/gpu_stall.spv.h"
+#include "host/steady_load.h"
 #include "host/shader_bundles.h"
 #include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
@@ -4766,6 +4767,7 @@ struct Candidate {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0, queues = 0;
     std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
+    std::uint32_t compute_queues = 0;           // its queues
     std::uint32_t xfer_family = UINT32_MAX;     // a family with transfer and neither graphics nor compute
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
@@ -4861,7 +4863,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             missing = "no graphics+compute queue";
             for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
-                    c.compute_family = i;
+                    c.compute_family = i, c.compute_queues = qs[i].queueCount;
             }
             for (std::uint32_t i = 0; i < nq && c.xfer_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
@@ -5226,6 +5228,7 @@ bool init_locked() {
         g.family = c.family;
         g.family_queues = c.queues;
         g.compute_family = c.compute_family;
+        g.compute_queues = c.compute_queues;
         g.xfer_family = c.xfer_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
@@ -6123,10 +6126,16 @@ bool init_locked() {
     VkDeviceQueueCreateInfo qcis[3] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
     std::uint32_t nqci = 1;
-    if (fg_async_own) {
+    // The steady load's queue (host/steady_load.h): the family's next one after frame generation's.
+    const std::uint32_t steady_index = fg_async_own ? 1 : 0;
+    const bool steady_own = steady_load_wanted() && g.compute_family != UINT32_MAX && g.compute_queues > steady_index;
+    if (steady_load_wanted() && !steady_own)
+        host_log("gpu: steady load: off - the device has no compute queue of its own to spare for it");
+    const float compute_prio[2] = {fg_async_own ? 1.0f : 0.0f, 0.0f};
+    if (fg_async_own || steady_own) {
         qcis[nqci].queueFamilyIndex = g.compute_family;
-        qcis[nqci].queueCount = 1;
-        qcis[nqci++].pQueuePriorities = prio;
+        qcis[nqci].queueCount = steady_own ? steady_index + 1 : 1;
+        qcis[nqci++].pQueuePriorities = compute_prio;
     }
     // The staged rings' copies on a transfer-only family's queue (rings_xfer_wanted).
     const bool xfer_own = rings_xfer_wanted() && g.xfer_family != UINT32_MAX;
@@ -6287,6 +6296,7 @@ bool init_locked() {
         }
     }
     busy_init_locked();
+    if (steady_own) steady_load_start(g.compute_family, steady_index);
     g.cmd_ = g.slots[0].cmd;
     g.fence = g.slots[0].fence;
     occlusion_device_ready_locked();

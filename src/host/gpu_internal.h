@@ -485,7 +485,7 @@ struct Gpu {
     // A compute-only queue family (UINT32_MAX: none), and the family of
     // fg_queues[2], frame generation's async work: that one's queue when it
     // was made, else `family` (host/framegen.h).
-    std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
+    std::uint32_t compute_family = UINT32_MAX, compute_queues = 0, fg_async_family = 0;
     // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it (rings_xfer: by
     // default, BBHOST_RINGS_STAGED=graphics not), its queue - used by the submitting thread under xfer_mu.
     std::uint32_t xfer_family = UINT32_MAX;
