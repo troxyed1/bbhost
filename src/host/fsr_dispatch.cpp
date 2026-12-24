@@ -38,6 +38,12 @@ struct Note {
 constexpr std::uint32_t kNotes = 4096;
 Note g_notes[kNotes];
 std::uint32_t g_seq = 0, g_evaluation = 0, g_number = 0;
+// BBHOST_UPSCALE_MARKERS=heavy: a marker on the dispatches of kDampFrom groups or more alone - two words each, some
+// fourteen of FSR 4's twenty-eight - to know where a loss was at next to no cost.
+const bool g_mark_heavy = [] {
+    const char* e = std::getenv("BBHOST_UPSCALE_MARKERS");
+    return e && !std::strcmp(e, "heavy");
+}();
 std::uint32_t g_told = 0;  // evaluations whose dispatches are logged
 
 void mark(VkCommandBuffer cmd, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t row, std::uint32_t rows) {
@@ -116,8 +122,8 @@ VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer cmd, std::uint32_t x, st
         host_log("fsr: evaluation %u, dispatch %u: %u x %u x %u groups%s", g_evaluation, g_number, x, y, z,
                  rows < y ? (", in " + std::to_string(std::uint64_t{(y + rows - 1) / rows} * z) + " pieces").c_str() : "");
     if (rows >= y) {
-        mark(cmd, x, y, z, 0, y);
-        if (g_damp_pipeline && (!g_damp.only || g_number == g_damp.only) && std::uint64_t{x} * y * z >= g_damp.from) damp(cmd);
+        if (!g_mark_heavy || std::uint64_t{x} * y * z >= kDampFrom) mark(cmd, x, y, z, 0, y);
+        if (g_damp_pipeline && (!g_damp.only || (g_number <= 64 && (g_damp.only >> (g_number - 1) & 1))) && std::uint64_t{x} * y * z >= g_damp.from) damp(cmd);
         g_dispatch(cmd, x, y, z);
         return;
     }
@@ -183,8 +189,11 @@ PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std:
     g_damp = damp;
     if (damp.groups) {
         if (!make_damp(device)) g_damp_pipeline = VK_NULL_HANDLE;
+        std::string which;
+        for (std::uint32_t n = 1; n <= 64; ++n)
+            if (damp.only >> (n - 1) & 1) which += (which.empty() ? "" : ", ") + std::to_string(n);
         host_log("fsr: %s%s of %u groups or more %s %u groups of light arithmetic, %u turns, beside them (BBHOST_FSR_DAMP, experimental)",
-                 damp.only ? "of each evaluation dispatch " : "dispatches", damp.only ? std::to_string(damp.only).c_str() : "", damp.from, g_damp_pipeline ? "have" : "could not be given", damp.groups, damp.turns);
+                 damp.only ? "of each evaluation dispatches " : "dispatches", which.c_str(), damp.from, g_damp_pipeline ? "have" : "could not be given", damp.groups, damp.turns);
     }
     if (g_pieces)
         host_log("fsr: dispatches of more than %u groups are made in pieces, one after another (BBHOST_FSR_PIECES, experimental)", g_pieces);
@@ -201,7 +210,10 @@ Damp damp_of(const char* e) {
     const long t = *end == ':' ? std::strtol(end + 1, nullptr, 10) : 0;
     if (n <= 0) return d;
     d.groups = static_cast<std::uint32_t>(std::min(n, 4096l));
-    if (const char* at = std::strchr(e, '@')) d.only = static_cast<std::uint32_t>(std::max(0l, std::strtol(at + 1, nullptr, 10)));
+    for (const char* at = std::strchr(e, '@'); at; at = std::strchr(at + 1, ',')) {
+        const long k = std::strtol(at + 1, nullptr, 10);
+        if (k >= 1 && k <= 64) d.only |= std::uint64_t{1} << (k - 1);
+    }
     if (t > 0) d.turns = static_cast<std::uint32_t>(std::min(t, 10000l));
     return d;
 }

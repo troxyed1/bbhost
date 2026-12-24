@@ -362,6 +362,7 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR f_derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
     f_derivatives.computeDerivativeGroupLinear = VK_TRUE;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.bufferDeviceAddress = have12.bufferDeviceAddress;  // (the light arithmetic's shader, as bbhost's device has it)
     f12.shaderFloat16 = have12.shaderFloat16;
     if (derivatives) f12.pNext = &f_derivatives;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -431,7 +432,7 @@ int main(int argc, char** argv) {
     if (damp) {
         using fsr_dispatch::damp_of;
         check(!damp_of(nullptr).groups && !damp_of("0").groups && damp_of("256").groups == 256 && damp_of("64:50").turns == 50 &&
-                  damp_of("64:50@20").only == 20 && damp_of("64@20").groups == 64 && !damp_of("64:50").only, "its setting");
+                  damp_of("64:50@20").only == 1u << 19 && damp_of("64:50@2,20").only == (1u << 19 | 2u) && damp_of("64@20").groups == 64 && !damp_of("64:50").only, "its setting");
         fsr_dispatch::Damp d = damp_of("4:2");
         d.from = 64;  // (a picture this size has none larger)
         g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, 0, nullptr, d);

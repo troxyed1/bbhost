@@ -8614,7 +8614,11 @@ void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::U
 }
 
 void gpu_fsr_marker(VkCommandBuffer cmd, std::uint32_t seq) {
-    if (!g.cmd_buffer_marker || !(markers_live() || upscale_markers_always())) return;
+    static const bool heavy = [] {  // (=heavy: the dispatches fsr_dispatch.cpp picks, and no word of the upscaling's steps)
+        const char* e = std::getenv("BBHOST_UPSCALE_MARKERS");
+        return e && !std::strcmp(e, "heavy");
+    }();
+    if (!g.cmd_buffer_marker || !(heavy || markers_live() || upscale_markers_always())) return;
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrStarted, seq);
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrFinished, seq);
 }
