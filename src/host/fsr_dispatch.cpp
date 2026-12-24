@@ -117,7 +117,7 @@ VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer cmd, std::uint32_t x, st
                  rows < y ? (", in " + std::to_string(std::uint64_t{(y + rows - 1) / rows} * z) + " pieces").c_str() : "");
     if (rows >= y) {
         mark(cmd, x, y, z, 0, y);
-        if (g_damp_pipeline && std::uint64_t{x} * y * z >= g_damp.from) damp(cmd);
+        if (g_damp_pipeline && (!g_damp.only || g_number == g_damp.only) && std::uint64_t{x} * y * z >= g_damp.from) damp(cmd);
         g_dispatch(cmd, x, y, z);
         return;
     }
@@ -183,8 +183,8 @@ PFN_vkGetDeviceProcAddr hook(VkDevice device, PFN_vkGetDeviceProcAddr next, std:
     g_damp = damp;
     if (damp.groups) {
         if (!make_damp(device)) g_damp_pipeline = VK_NULL_HANDLE;
-        host_log("fsr: dispatches of %u groups or more %s %u groups of light arithmetic, %u turns, beside them (BBHOST_FSR_DAMP, experimental)",
-                 damp.from, g_damp_pipeline ? "have" : "could not be given", damp.groups, damp.turns);
+        host_log("fsr: %s%s of %u groups or more %s %u groups of light arithmetic, %u turns, beside them (BBHOST_FSR_DAMP, experimental)",
+                 damp.only ? "of each evaluation dispatch " : "dispatches", damp.only ? std::to_string(damp.only).c_str() : "", damp.from, g_damp_pipeline ? "have" : "could not be given", damp.groups, damp.turns);
     }
     if (g_pieces)
         host_log("fsr: dispatches of more than %u groups are made in pieces, one after another (BBHOST_FSR_PIECES, experimental)", g_pieces);
@@ -201,6 +201,7 @@ Damp damp_of(const char* e) {
     const long t = *end == ':' ? std::strtol(end + 1, nullptr, 10) : 0;
     if (n <= 0) return d;
     d.groups = static_cast<std::uint32_t>(std::min(n, 4096l));
+    if (const char* at = std::strchr(e, '@')) d.only = static_cast<std::uint32_t>(std::max(0l, std::strtol(at + 1, nullptr, 10)));
     if (t > 0) d.turns = static_cast<std::uint32_t>(std::min(t, 10000l));
     return d;
 }

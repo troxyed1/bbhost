@@ -430,7 +430,8 @@ int main(int argc, char** argv) {
     const bool damp = argc > 2 && !std::strcmp(argv[2], "damp");
     if (damp) {
         using fsr_dispatch::damp_of;
-        check(!damp_of(nullptr).groups && !damp_of("0").groups && damp_of("256").groups == 256 && damp_of("64:50").turns == 50, "its setting");
+        check(!damp_of(nullptr).groups && !damp_of("0").groups && damp_of("256").groups == 256 && damp_of("64:50").turns == 50 &&
+                  damp_of("64:50@20").only == 20 && damp_of("64@20").groups == 64 && !damp_of("64:50").only, "its setting");
         fsr_dispatch::Damp d = damp_of("4:2");
         d.from = 64;  // (a picture this size has none larger)
         g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, 0, nullptr, d);
