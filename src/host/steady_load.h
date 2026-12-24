@@ -18,6 +18,8 @@
 // game shows frames; nothing waits for them.
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -50,6 +52,8 @@ inline std::uint32_t next_turns(std::uint32_t turns, double took_ms) {
 namespace gpu {
 // Whether the device is to have a queue for it (gpu.cpp, as the device is made).
 bool steady_load_wanted();
+// Why its queue cannot be made at the low global priority; null: it can.
+const char* steady_load_low_missing(VkPhysicalDevice phys, std::uint32_t family);
 // Once the device is made: its thread, jobs on queue `index` of `family`.
 void steady_load_start(std::uint32_t family, std::uint32_t index);
 }  // namespace gpu

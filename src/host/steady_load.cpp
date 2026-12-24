@@ -2,10 +2,13 @@
 // that keeps two of them on their queue while the game shows frames.
 #include "host/steady_load.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -158,6 +161,24 @@ bool steady_load_wanted() {
     static const std::uint32_t groups = steady_load::groups_of(std::getenv("BBHOST_STEADY_LOAD"));
     g_load.groups = groups;
     return groups != 0;
+}
+
+const char* steady_load_low_missing(VkPhysicalDevice phys, std::uint32_t family) {
+    std::uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ext(n);
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, ext.data());
+    if (std::none_of(ext.begin(), ext.end(), [](const auto& e) { return !std::strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME); }))
+        return "the driver has no VK_KHR_global_priority";
+    vkGetPhysicalDeviceQueueFamilyProperties2(phys, &n, nullptr);
+    std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> prios(n, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
+    std::vector<VkQueueFamilyProperties2> fams(n, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+    for (std::uint32_t i = 0; i < n; ++i) fams[i].pNext = &prios[i];
+    vkGetPhysicalDeviceQueueFamilyProperties2(phys, &n, fams.data());
+    if (family < n)
+        for (std::uint32_t i = 0; i < std::min<std::uint32_t>(prios[family].priorityCount, VK_MAX_GLOBAL_PRIORITY_SIZE_KHR); ++i)
+            if (prios[family].priorities[i] == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR) return nullptr;
+    return "the compute family has no low global priority";
 }
 
 void steady_load_start(std::uint32_t family, std::uint32_t index) {

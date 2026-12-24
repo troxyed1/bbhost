@@ -36,6 +36,7 @@
 #include "host/shadow_copy_order.h"
 #include "host/staged_rings.h"
 #include "host/fsr_dispatch.h"
+#include "host/settings.h"
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/steady_load.h"
 #include "host/shader_bundles.h"
@@ -6138,6 +6139,21 @@ bool init_locked() {
         qcis[nqci].queueCount = steady_own ? steady_index + 1 : 1;
         qcis[nqci++].pQueuePriorities = compute_prio;
     }
+    // The steady load behind every frame's work where the driver can tell them
+    // apart (VK_KHR_global_priority; queues of one family of one priority share
+    // it): only while frame generation, whose async work is on the same
+    // family, is off as the game starts.
+    VkDeviceQueueGlobalPriorityCreateInfoKHR low{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+    low.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+    VkDeviceQueueCreateInfo* steady_qci = steady_own ? &qcis[nqci - 1] : nullptr;
+    if (steady_own) {
+        const char* why = host_settings_ref().frame_generation ? "frame generation is on" : steady_load_low_missing(g.phys, g.compute_family);
+        if (!why) {
+            dext.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+            steady_qci->pNext = &low;
+        }
+        host_log("gpu: steady load: its queue is %s%s", why ? "at the frames' global priority: " : "at the low global priority", why ? why : "");
+    }
     // The staged rings' copies on a transfer-only family's queue (rings_xfer_wanted).
     const bool xfer_own = rings_xfer_wanted() && g.xfer_family != UINT32_MAX;
     if (xfer_own) {
@@ -6153,6 +6169,13 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    if (dr == VK_ERROR_NOT_PERMITTED_KHR && steady_qci && steady_qci->pNext) {
+        host_log("gpu: steady load: the driver refused the low global priority; made without it");
+        steady_qci->pNext = nullptr;
+        dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
+        dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
+        upscaler_device_done(dr);
+    }
     if (dr == VK_SUCCESS) {
         // AMD's FSR on an AMD card: its dispatches in pieces, or with progress markers, when asked for (host/fsr_dispatch.h).
         PFN_vkGetDeviceProcAddr procs = vkGetDeviceProcAddr;
