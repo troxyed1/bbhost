@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -20,14 +21,15 @@
 namespace gpu {
 namespace {
 
-constexpr int kJobs = 2;  // in flight
+constexpr int kJobs = 2;           // in flight
+constexpr int kUpscaleJobs = 4;    // the same with a job a frame
 
 struct Load {
     std::uint32_t groups = 0;
     bool gated = false, made = false;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd[kJobs] = {};
+    VkCommandBuffer cmd[kUpscaleJobs] = {};
     VkSemaphore timeline = VK_NULL_HANDLE;  // a job's number once it has run
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -45,7 +47,7 @@ bool make(std::uint32_t family, std::uint32_t index) {
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = l.pool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = kJobs;
+    cai.commandBufferCount = kUpscaleJobs;
     if (vkAllocateCommandBuffers(g.device, &cai, l.cmd) != VK_SUCCESS) return false;
     VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -75,16 +77,24 @@ bool make(std::uint32_t family, std::uint32_t index) {
 
 // Job `n` recorded and handed to its queue. Under the queue lock, as every
 // submission is: whoever waits for the whole device holds it.
-bool submit(std::uint64_t n, std::uint32_t turns) {
+// With `upscaling`, once the game's submissions before `after` have run.
+bool submit(std::uint64_t n, std::uint32_t turns, std::uint32_t upscaling = 0, std::uint64_t after = 0) {
     Load& l = g_load;
-    const VkCommandBuffer cmd = l.cmd[n % kJobs];
+    const VkCommandBuffer cmd = l.cmd[n % (l.gated ? kUpscaleJobs : kJobs)];
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
     struct Push {
         std::uint64_t sink;
-        std::uint32_t turns, gated;
-    } push{l.sink.address, turns, l.gated ? 1u : 0u};
+        std::uint32_t turns, upscaling;
+    } push{l.sink.address, turns, upscaling};
+    if (upscaling && n == 1) {
+        vkCmdFillBuffer(cmd, l.sink.buffer, 0, VK_WHOLE_SIZE, 0);  // (the gate before any upscaling wrote it)
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline);
     vkCmdPushConstants(cmd, l.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, l.groups, 1, 1);
@@ -98,6 +108,14 @@ bool submit(std::uint64_t n, std::uint32_t turns) {
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &l.timeline;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (upscaling) {
+        ti.waitSemaphoreValueCount = 1;
+        ti.pWaitSemaphoreValues = &after;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &g.timeline;
+        si.pWaitDstStageMask = &stage;
+    }
     std::lock_guard<std::mutex> q(g.queue_mu);
     return vkQueueSubmit(l.queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
 }
@@ -156,6 +174,52 @@ void run() {
     host_log("gpu: steady load: ended after %llu jobs (the device is lost, or a job did not finish)", static_cast<unsigned long long>(n));
 }
 
+// The last upscaling recorded: its number and its submission.
+std::mutex g_up_mu;
+std::condition_variable g_up_cv;
+std::uint32_t g_up_number = 0;
+std::uint64_t g_up_serial = 0;
+
+void run_upscale() {
+    host_thread_set_name("bb-steady-load");
+    using Clock = std::chrono::steady_clock;
+    std::uint64_t n = 0, jobs = 0, late = 0;
+    std::uint32_t last = 0, from = 0;
+    Clock::time_point said = Clock::now();
+    for (;;) {
+        std::uint32_t number;
+        std::uint64_t serial;
+        {
+            std::unique_lock<std::mutex> lk(g_up_mu);
+            g_up_cv.wait(lk, [&] { return g_up_number != last; });
+            number = g_up_number;
+            serial = g_up_serial;
+        }
+        last = number;
+        // The submission before it is with the queue first: a job waiting for
+        // one that is not could hold up a wait for the whole device for good.
+        const Clock::time_point t0 = Clock::now();
+        while (stream_submitted_serial() < serial && Clock::now() - t0 < std::chrono::milliseconds(20))
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        if (stream_submitted_serial() < serial) {
+            ++late;
+            continue;
+        }
+        if (n >= kUpscaleJobs && !wait(n + 1 - kUpscaleJobs)) break;
+        if (!submit(n + 1, steady_load::kUpscaleTurns, number, serial)) break;
+        ++n;
+        ++jobs;
+        if (Clock::now() - said > std::chrono::seconds(30)) {
+            host_log("gpu: steady load: %llu jobs of %u groups for %u upscalings, %llu not handed over in time", static_cast<unsigned long long>(jobs),
+                     g_load.groups, number - from, static_cast<unsigned long long>(late));
+            said = Clock::now();
+            from = number;
+            jobs = late = 0;
+        }
+    }
+    host_log("gpu: steady load: ended after %llu jobs (the device is lost, or a job did not finish)", static_cast<unsigned long long>(n));
+}
+
 }  // namespace
 
 bool steady_load_wanted() {
@@ -188,21 +252,34 @@ void steady_load_start(std::uint32_t family, std::uint32_t index) {
         host_log("gpu: steady load: its queue, pipeline or buffer could not be made; off");
         return;
     }
+    if (g_load.gated && !g.timeline) {
+        host_log("gpu: steady load: BBHOST_STEADY_WHEN=upscale needs the submissions' timeline semaphore; off");
+        return;
+    }
     host_log("gpu: steady load on (BBHOST_STEADY_LOAD=%u, experimental): %u invocations of arithmetic kept on queue %u of compute family %u "
              "%s, at the lowest priority",
              g_load.groups, g_load.groups * 64, index, family,
              g_load.gated ? "while a frame's upscaling runs (BBHOST_STEADY_WHEN=upscale)" : "beside the frames");
     g_load.made = true;
-    std::thread(run).detach();
+    std::thread(g_load.gated ? run_upscale : run).detach();
 }
 
-// Written as the front end comes to it: at the start before the work ahead of
-// the upscaling has drained. The waves see it soon after, not at once, and
-// nothing depends on when.
+// The gate is written as the front end comes to it: at the start before the
+// work ahead of the upscaling has drained. The waves see it soon after, not at
+// once, and nothing depends on when. Under the renderer's lock.
 void steady_load_gate(VkCommandBuffer cmd, bool on) {
     if (!g_load.made || !g_load.gated) return;
-    const std::uint32_t word = on ? 1 : 0;
+    static std::uint32_t number = 0;
+    if (on && ++number == 0) number = 1;  // (0: no upscaling)
+    const std::uint32_t word = on ? 2 * number - 1 : 2 * number;
     vkCmdUpdateBuffer(cmd, g_load.sink.buffer, 4, 4, &word);
+    if (!on) return;
+    {
+        std::lock_guard<std::mutex> lk(g_up_mu);
+        g_up_number = number;
+        g_up_serial = g.flushes;
+    }
+    g_up_cv.notify_one();
 }
 
 }  // namespace gpu

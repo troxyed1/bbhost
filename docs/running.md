@@ -314,7 +314,7 @@ that and not from nothing. An RX 9070 XT at -150 mV, which lost the device in
 under a minute, ran more than five with 256, at about a third of the frame
 rate; 32 ran five minutes at about a fifth less, and lost it in seconds in a
 build without the progress markers. `BBHOST_STEADY_WHEN=upscale` runs that load
-only during a frame's upscaling, and `BBHOST_UPSCALE_MARKERS=1` keeps the
+only during a frame's upscaling, a job a frame, and `BBHOST_UPSCALE_MARKERS=1` keeps the
 upscaling's own progress markers on everywhere.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,

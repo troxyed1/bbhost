@@ -40,8 +40,10 @@ inline std::uint32_t groups_of(const char* e) {
     return static_cast<std::uint32_t>(std::min<long>(n, kMaxGroups));
 }
 
-// BBHOST_STEADY_WHEN=upscale: the arithmetic only while the frame's upscaling
-// is on the GPU, where the losses were; the waves then only read a word.
+// BBHOST_STEADY_WHEN=upscale: a job a frame, only while its upscaling is on the
+// GPU, where the losses were. The job waits for the submission before the
+// upscaling's, reads a word until the upscaling begins, and ends with it.
+constexpr std::uint32_t kUpscaleTurns = 1u << 16;  // its bound, about 7 ms of arithmetic
 inline bool gated_of(const char* e) { return e && !std::strcmp(e, "upscale"); }
 
 // The turns of the next job, from the last one's and how long it took: towards

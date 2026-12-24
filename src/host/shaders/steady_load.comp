@@ -13,13 +13,13 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) volatile buffer Sink {
     uint word;  // never written in practice: the result can't be known, so the turns are not taken out
-    uint gate;  // the frames' command buffers: 1 from the upscaling's start to its end
+    uint gate;  // the frames' command buffers: 2 n - 1 as upscaling n starts, 2 n as it has ended
 };
 
 layout(push_constant) uniform Push {
     Sink sink;
     uint turns;
-    uint gated;  // 1: arithmetic only while the gate is 1; else a turn only reads it, which leaves the units to the frame
+    uint upscaling;  // the upscaling this job is for: arithmetic while it runs, the end once it has ended; 0: every turn
 } pc;
 
 void main() {
@@ -27,7 +27,11 @@ void main() {
     vec4 a = vec4(s, s + 0.1, s + 0.2, s + 0.3), b = a + 0.4, c = a + 0.8, d = a + 1.2;
     const uint n = min(pc.turns, 1u << 20);  // (bounded whatever the word holds)
     for (uint i = 0u; i < n; ++i) {
-        if (pc.gated != 0u && pc.sink.gate == 0u) continue;
+        if (pc.upscaling != 0u) {
+            const int past = int(pc.sink.gate - (2u * pc.upscaling - 1u));  // (the numbers may wrap)
+            if (past > 0) break;
+            if (past < 0) continue;  // not begun
+        }
         for (int k = 0; k < 8; ++k) {  // each stays within 0..4
             a = fma(a, vec4(0.75), vec4(0.3));
             b = fma(b, vec4(0.70), vec4(0.4));
