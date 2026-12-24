@@ -191,12 +191,15 @@ constexpr std::uint32_t kMaxImages = 32;
 constexpr std::uint32_t kMaxQueued = 2048;    // dispatches + draws per flush
 constexpr std::uint32_t kParamsStride = 512;  // bytes per StageParams slot in the ring (352 bytes, a multiple of 256)
 constexpr std::uint32_t kStageSlots = 2;      // VS + PS descriptor sets per draw
-// Command buffers in flight, at most (BBHOST_GPU_SLOTS picks fewer, Gpu::slot_count).
+// Command buffers in flight, at most (BBHOST_GPU_SLOTS picks another number, Gpu::slot_count).
 // The command processor submits after every game command buffer - about 11 a
 // frame in the world - so 8 let it run less than a frame ahead of the GPU: on
 // the laptop it waited 1.1-1.9 s of every 5 s for a slot in heavy views, and
 // the frame rate fell to 53-56 there. 16: 6-10 ms, 60 fps (2026-10-04).
-constexpr int kSlots = 16;
+// Room for 24, taken only when BBHOST_GPU_SLOTS asks: submissions gathered eight
+// at a time (BBHOST_SUBMIT_GATHER) then have one group running and two behind it.
+constexpr int kSlots = 24;
+constexpr int kSlotsDefault = 16;
 // Upload staging's chunk size: 64 MiB, BBHOST_STAGING_CHUNK_MB=<4..64> smaller
 // (each chunk given back in play is one vkFreeMemory, which on an RTX 4070
 // took 22-29 ms for 64 MiB and stalled the frame behind it; gpu.cpp).
@@ -566,7 +569,7 @@ struct Gpu {
     };
     Slot slots[kSlots];
     int slot = 0;
-    int slot_count = kSlots;  // slots in use (BBHOST_GPU_SLOTS); submission n is in slots[n % slot_count]
+    int slot_count = kSlotsDefault;  // slots in use (BBHOST_GPU_SLOTS); submission n is in slots[n % slot_count]
     // Upload staging chunks free for reuse (acquire_staging_locked).
     std::vector<DevBuffer> staging_free;
     std::uint64_t staging_free_bytes = 0;

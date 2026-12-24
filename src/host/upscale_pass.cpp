@@ -60,6 +60,7 @@
 // scene (render.cpp). BBHOST_EMBERS=0 off.
 #include "hle/modules.h"
 #include "host/framegen.h"
+#include "engine/loading.h"
 #include "engine/render_scale.h"
 #include "core/host_clock.h"
 #include "host/gpu_internal.h"
@@ -2331,6 +2332,28 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             else
                 host_log("upscaler: %s at %ux%u (native, the scene's size), scene format %d, depth format %d",
                          method == 1 ? "DLAA" : method == kUpscaleTaa ? "TAA" : "FSR native AA", g_w, g_h, static_cast<int>(scene.format), static_cast<int>(depth.format));
+        }
+    }
+    // Outside the game's world - a loading screen, the title - frames go by as
+    // fast as the machine makes them, hundreds a second, each upscaled though
+    // little of it is seen: there BBHOST_UPSCALE_IDLE_FPS=<n> (experimental, off
+    // unless set) upscales at most n of them a second, and the others show the
+    // last picture made. The loaders, which step once a frame, run on as fast.
+    {
+        static const std::uint64_t idle_ns = [] {
+            const char* e = std::getenv("BBHOST_UPSCALE_IDLE_FPS");
+            const long n = e ? std::strtol(e, nullptr, 10) : 0;
+            return n > 0 ? 1000000000ull / static_cast<std::uint64_t>(std::clamp(n, 30l, 1000l)) : 0ull;
+        }();
+        static std::uint64_t last_ns = 0, left_out = 0;
+        if (idle_ns && scaled && g_output_ready && !remade && !loading_in_world() && !framegen_active() && !render_hooks_on()) {
+            const std::uint64_t now = host_clock_monotonic_ns();
+            if (now - last_ns < idle_ns) {
+                if (left_out++ == 0) host_log("upscaler: outside the world at most %llu frames a second are upscaled (BBHOST_UPSCALE_IDLE_FPS)",
+                                              static_cast<unsigned long long>(1000000000ull / idle_ns));
+                return true;
+            }
+            last_ns = now;
         }
     }
     if (!depth_view_locked(depth)) return false;
