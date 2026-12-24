@@ -13,13 +13,16 @@
 // filled with a sentinel before the last dispatch, so a dispatch that writes
 // nothing fails. With the Khronos validation layer installed, any validation
 // error fails it too.
-//   ffx_fsr3_test LIBRARY       exit 77 without a Vulkan device
+//   ffx_fsr3_test LIBRARY           exit 77 without a Vulkan device
+//   ffx_fsr3_test LIBRARY pieces    the same with FSR's dispatches made in pieces (host/fsr_dispatch.h)
 #include <vulkan/vulkan.h>
 
 #include "ffx_api.h"
 #include "ffx_api_types.h"
 #include "ffx_upscale.h"
 #include "vk/ffx_api_vk.h"
+
+#include "host/fsr_dispatch.h"
 
 #include <dlfcn.h>
 
@@ -35,6 +38,7 @@
 namespace {
 
 int g_failures = 0;
+PFN_vkGetDeviceProcAddr g_procs = nullptr;  // `pieces`: the host's functions for FSR (host/fsr_dispatch.h)
 void check(bool ok, const char* what) {
     std::printf("%s: %s\n", ok ? "ok" : "FAIL", what);
     if (!ok) ++g_failures;
@@ -411,6 +415,15 @@ int main(int argc, char** argv) {
            make_buffer(vk, &readback0, ow * oh * 8);
     check(made, "the test's images and buffers");
     if (!made) return 1;
+    // `pieces`: small ones, so that a picture this size has some.
+    const bool pieces = argc > 2 && !std::strcmp(argv[2], "pieces");
+    if (pieces) {
+        using fsr_dispatch::piece_rows;
+        check(piece_rows(240, 135, 1, 0) == 135 && piece_rows(16, 16, 1, 256) == 16, "off, or small enough: a dispatch whole");
+        check(piece_rows(240, 135, 1, 512) == 3 && piece_rows(16, 16, 2, 256) == 16, "pieces of whole rows");
+        check(piece_rows(240, 135, 1, 1) == 3 && piece_rows(100000, 2, 1, 512) == 1, "no more than 64 of them, and never less than a row");
+        g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, 64, [](VkCommandBuffer, std::uint32_t) {});
+    }
 
     // One run: a context, 64 frames, FSR's picture after the first and after the last; the jitter handed to FSR times
     // `sign` (the picture is always drawn with it as it is).
@@ -422,7 +435,7 @@ int main(int argc, char** argv) {
         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         backend.deviceContext.vkDevice = vk.device;
         backend.deviceContext.vkPhysicalDevice = vk.phys;
-        backend.deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+        backend.deviceContext.vkDeviceProcAddr = g_procs ? g_procs : vkGetDeviceProcAddr;
         ffxCreateContextDescUpscale cd{};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = &backend.header;
@@ -605,7 +618,7 @@ int main(int argc, char** argv) {
         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         backend.deviceContext.vkDevice = vk.device;
         backend.deviceContext.vkPhysicalDevice = vk.phys;
-        backend.deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+        backend.deviceContext.vkDeviceProcAddr = g_procs ? g_procs : vkGetDeviceProcAddr;
         ffxCreateContextDescUpscale cd{};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = &backend.header;
@@ -675,6 +688,7 @@ int main(int argc, char** argv) {
         vkDestroyBuffer(vk.device, b->buffer, nullptr);
         vkFreeMemory(vk.device, b->memory, nullptr);
     }
+    if (pieces) check(fsr_dispatch::in_pieces() > 0, "dispatches were made in pieces");
     vkDestroyDevice(vk.device, nullptr);
     if (messenger) {
         auto kill = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(vk.instance, "vkDestroyDebugUtilsMessengerEXT"));

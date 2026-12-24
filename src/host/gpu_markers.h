@@ -52,6 +52,8 @@ constexpr std::uint32_t kFinishedBefore = 4;  // bottom of the pipe there: every
 constexpr std::uint32_t kOpReached = 8;       // top of the pipe before an op between draws: its sequence number
 constexpr std::uint32_t kUpscaleStarted = 12;   // top of the pipe before a step of the upscaling: upscale_word
 constexpr std::uint32_t kUpscaleFinished = 16;  // bottom of the pipe there: everything before that step had finished
+constexpr std::uint32_t kFsrStarted = 20;   // top of the pipe before a dispatch of FSR's own (host/fsr_dispatch.h): its number
+constexpr std::uint32_t kFsrFinished = 24;  // bottom of the pipe there: everything before it had finished
 
 // The steps of the upscaling (upscale_pass.cpp), whose dispatches are recorded into the command buffer in place - the
 // upscaler's own by its vendor's library, which notes no op: without words of their own a loss in any of them reads as

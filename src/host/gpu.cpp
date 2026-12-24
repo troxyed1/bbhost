@@ -35,8 +35,8 @@
 #include "host/ring_budget.h"
 #include "host/shadow_copy_order.h"
 #include "host/staged_rings.h"
+#include "host/fsr_dispatch.h"
 #include "host/shaders/gpu_stall.spv.h"
-#include "host/steady_load.h"
 #include "host/shader_bundles.h"
 #include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
@@ -4767,7 +4767,6 @@ struct Candidate {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0, queues = 0;
     std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
-    std::uint32_t compute_queues = 0;           // its queues
     std::uint32_t xfer_family = UINT32_MAX;     // a family with transfer and neither graphics nor compute
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
@@ -4863,7 +4862,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             missing = "no graphics+compute queue";
             for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
-                    c.compute_family = i, c.compute_queues = qs[i].queueCount;
+                    c.compute_family = i;
             }
             for (std::uint32_t i = 0; i < nq && c.xfer_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
@@ -5228,7 +5227,6 @@ bool init_locked() {
         g.family = c.family;
         g.family_queues = c.queues;
         g.compute_family = c.compute_family;
-        g.compute_queues = c.compute_queues;
         g.xfer_family = c.xfer_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
@@ -6126,16 +6124,10 @@ bool init_locked() {
     VkDeviceQueueCreateInfo qcis[3] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
     std::uint32_t nqci = 1;
-    // The steady load's queue (host/steady_load.h): the family's next one after frame generation's.
-    const std::uint32_t steady_index = fg_async_own ? 1 : 0;
-    const bool steady_own = steady_load_wanted() && g.compute_family != UINT32_MAX && g.compute_queues > steady_index;
-    if (steady_load_wanted() && !steady_own)
-        host_log("gpu: steady load: off - the device has no compute queue of its own to spare for it");
-    const float compute_prio[2] = {fg_async_own ? 1.0f : 0.0f, 0.0f};
-    if (fg_async_own || steady_own) {
+    if (fg_async_own) {
         qcis[nqci].queueFamilyIndex = g.compute_family;
-        qcis[nqci].queueCount = steady_own ? steady_index + 1 : 1;
-        qcis[nqci++].pQueuePriorities = compute_prio;
+        qcis[nqci].queueCount = 1;
+        qcis[nqci++].pQueuePriorities = prio;
     }
     // The staged rings' copies on a transfer-only family's queue (rings_xfer_wanted).
     const bool xfer_own = rings_xfer_wanted() && g.xfer_family != UINT32_MAX;
@@ -6152,7 +6144,13 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
-    if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
+    if (dr == VK_SUCCESS) {
+        // AMD's FSR on an AMD card: its dispatches in pieces, or with progress markers, when asked for (host/fsr_dispatch.h).
+        PFN_vkGetDeviceProcAddr procs = vkGetDeviceProcAddr;
+        if (g.vendor_id == 0x1002)
+            procs = fsr_dispatch::hook(g.device, procs, fsr_dispatch::pieces_asked(), std::getenv("BBHOST_GPU_CHECKPOINTS") ? gpu_fsr_marker : nullptr);
+        upscaler_attach(g.instance, g.phys, g.device, kSlots + 2, procs);
+    }
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
             reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(g.device, "vkCmdPushDescriptorSetKHR"));
@@ -6296,7 +6294,6 @@ bool init_locked() {
         }
     }
     busy_init_locked();
-    if (steady_own) steady_load_start(g.compute_family, steady_index);
     g.cmd_ = g.slots[0].cmd;
     g.fence = g.slots[0].fence;
     occlusion_device_ready_locked();
@@ -8500,6 +8497,12 @@ void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::U
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kUpscaleFinished, value);
 }
 
+void gpu_fsr_marker(VkCommandBuffer cmd, std::uint32_t seq) {
+    if (!g.cmd_buffer_marker || !markers_live()) return;
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrStarted, seq);
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrFinished, seq);
+}
+
 // Where the upscaling's words were left, for a device-loss report.
 void report_upscale_words(std::uint32_t started, std::uint32_t finished) {
     const gpu_markers::UpscaleReading r = gpu_markers::read_upscale_words(started, finished);
@@ -8840,6 +8843,12 @@ void report_checkpoints() {
         std::memcpy(&up_started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kUpscaleStarted, 4);
         std::memcpy(&up_finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kUpscaleFinished, 4);
         report_upscale_words(up_started, up_finished);
+        std::uint32_t fsr_started = 0, fsr_finished = 0;
+        std::memcpy(&fsr_started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFsrStarted, 4);
+        std::memcpy(&fsr_finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFsrFinished, 4);
+        if (fsr_started)
+            host_log("gpu: buffer marker: of FSR's own dispatches the GPU had begun %s; everything before %s had finished",
+                     fsr_dispatch::describe(fsr_started).c_str(), fsr_dispatch::describe(fsr_finished).c_str());
         return;
     }
     auto get_data = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(g.device, "vkGetQueueCheckpointDataNV"));

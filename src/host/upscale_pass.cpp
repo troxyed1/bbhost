@@ -76,6 +76,7 @@
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
+#include "host/fsr_dispatch.h"
 #include "host/upscaler.h"
 #include "host/view_block.h"
 #include "log.h"
@@ -2528,6 +2529,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
     gpu_upscale_marker(cb, mark_frame, gpu_markers::UpscaleStep::kUpscaler);
+    fsr_dispatch::begin();
     const bool ok = method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
                                             glow && glow->width == scene.width && glow->height == scene.height ? glow : nullptr, taa_motion,

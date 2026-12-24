@@ -485,7 +485,7 @@ struct Gpu {
     // A compute-only queue family (UINT32_MAX: none), and the family of
     // fg_queues[2], frame generation's async work: that one's queue when it
     // was made, else `family` (host/framegen.h).
-    std::uint32_t compute_family = UINT32_MAX, compute_queues = 0, fg_async_family = 0;
+    std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
     // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it (rings_xfer: by
     // default, BBHOST_RINGS_STAGED=graphics not), its queue - used by the submitting thread under xfer_mu.
     std::uint32_t xfer_family = UINT32_MAX;
@@ -3261,6 +3261,8 @@ void gpu_checkpoint(unsigned kind, std::uint64_t index);
 void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index);
 // A step of the upscaling begins in `cmd` (host/gpu_markers.h UpscaleStep): AMD's markers alone, in their window.
 void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::UpscaleStep step);
+// A dispatch of FSR's own begins in `cmd` (host/fsr_dispatch.h), the same way.
+void gpu_fsr_marker(VkCommandBuffer cmd, std::uint32_t seq);
 // AMD's markers are written in what the command processor records now: their
 // window is open (host/gpu_markers.h Window - a loading screen's by default).
 // It changes only where a recording begins (gpu.cpp markers_window_locked,
