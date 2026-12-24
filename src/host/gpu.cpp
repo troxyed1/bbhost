@@ -439,6 +439,46 @@ const std::uint64_t g_test_gpu_delay_ns = [] {
 // Written by the submission thread only (relaxed stores), read by the report.
 std::atomic<std::uint64_t> g_sub_jobs_done{0}, g_sub_queue_submits{0}, g_sub_jobs_merged{0}, g_sub_fence_submits{0};
 
+// BBHOST_SUBMIT_GATHER=<us> (experimental, off by default): while the last
+// queue submission has not begun - the one before it still runs - the thread
+// waits up to this long for the jobs that follow and hands them over as one
+// (BBHOST_SUBMIT_MERGE's path). The GPU rests a little between any two
+// submissions; with a whole one ahead of it, one that goes in later is not one
+// that starts later. Someone waiting for a submission to go in (SubmitUrgent),
+// a job that cannot be merged, or the GPU catching up ends the wait.
+const std::uint32_t g_submit_gather_us = [] {
+    const char* e = std::getenv("BBHOST_SUBMIT_GATHER");
+    const long n = e && *e ? std::strtol(e, nullptr, 10) : 0;
+    return static_cast<std::uint32_t>(std::clamp<long>(n, 0, 2000));
+}();
+std::atomic<int> g_sub_urgent{0};
+struct SubmitUrgent {
+    SubmitUrgent() { g_sub_urgent.fetch_add(1, std::memory_order_acq_rel); }
+    ~SubmitUrgent() { g_sub_urgent.fetch_sub(1, std::memory_order_acq_rel); }
+};
+std::atomic<std::uint64_t> g_sub_gathers{0}, g_sub_gather_ns{0};
+std::uint64_t g_sub_before_last = 0, g_sub_last = 0;  // the timeline's values the last two queue submissions of game work end at (the thread's own)
+void note_queue_submission(std::uint64_t serial) {
+    if (serial == ~0ull) return;
+    g_sub_before_last = g_sub_last;
+    g_sub_last = serial + 1;
+}
+bool gpu_has_backlog() {
+    std::uint64_t v = 0;
+    return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS && v < g_sub_before_last;  // (a lost device's: an error, or all ones)
+}
+
+// BBHOST_SLOT_FENCES=0 (experimental): with the timeline semaphore, a game
+// submission carries no fence of its own - the timeline's value says the same
+// - so nothing is signalled, reset and, for merged jobs, submitted for it.
+bool slot_fences() {
+    static const bool asked_off = [] {
+        const char* e = std::getenv("BBHOST_SLOT_FENCES");
+        return e && e[0] == '0';
+    }();
+    return !(asked_off && g_timeline_on.load(std::memory_order_acquire));
+}
+
 bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal && j.ncmds <= 2; }
 
 void add_relaxed_counter(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) { c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
@@ -522,6 +562,26 @@ void submit_thread() {
                 }
             }
             g_sub_busy = true;
+            if (g_submit_gather_us && n < g_submit_merge && merge_candidate(jobs[0]) && g_sub_jobs.empty() && g_timeline_on.load(std::memory_order_relaxed)) {
+                const std::uint64_t t0 = host_clock_monotonic_ns(), until = t0 + g_submit_gather_us * 1000ull;
+                bool more = true;
+                while (more && n < g_submit_merge) {
+                    lk.unlock();
+                    for (int i = 0; i < 64; ++i) _mm_pause();
+                    more = !g_sub_urgent.load(std::memory_order_acquire) && host_clock_monotonic_ns() < until && gpu_has_backlog();
+                    lk.lock();
+                    while (n < g_submit_merge && !g_sub_jobs.empty()) {
+                        if (!merge_candidate(g_sub_jobs.front()) || g_sub_jobs.front().wait) {
+                            more = false;
+                            break;
+                        }
+                        jobs[n++] = g_sub_jobs.front();
+                        g_sub_jobs.pop_front();
+                    }
+                }
+                add_relaxed_counter(g_sub_gathers);
+                add_relaxed_counter(g_sub_gather_ns, host_clock_monotonic_ns() - t0);
+            }
         }
         if (g_test_gpu_delay_ns && jobs[0].enqueued_ns) {
             const std::uint64_t due = jobs[0].enqueued_ns + g_test_gpu_delay_ns, now = host_clock_monotonic_ns();
@@ -532,6 +592,7 @@ void submit_thread() {
         } else {
             submit_jobs_merged(jobs, n);
         }
+        note_queue_submission(jobs[n - 1].serial);
         add_relaxed_counter(g_sub_jobs_done, n);
         add_relaxed_counter(g_sub_queue_submits);
         std::lock_guard<std::mutex> lk(g_sub_mu);
@@ -1506,7 +1567,15 @@ void log_validation_census() {
 // and, first, until the recorder has handed over every submission in the
 // blocks published so far (the command stream's kEndSubmit and
 // kForeignSubmit): work queued after this goes behind them.
+// A slot's submission, already in the queue (stream_submitted_serial), has run.
+bool slot_run_locked(const Gpu::Slot& sl) {
+    if (slot_fences()) return vkGetFenceStatus(g.device, sl.fence) == VK_SUCCESS;
+    std::uint64_t v = 0;
+    return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS && v > sl.serial;
+}
+
 void queue_drain() {
+    const SubmitUrgent urgent;
     stream_drain_published();
     if (!g_sub_running) return;
     std::unique_lock<std::mutex> lk(g_sub_mu);
@@ -1549,11 +1618,14 @@ std::string submit_thread_report() { return submit_thread_report_impl(); }
 std::string submit_merge_report() {
     if (!g_sub_running) return {};
     const std::uint64_t jobs = g_sub_jobs_done.load(std::memory_order_relaxed), subs = g_sub_queue_submits.load(std::memory_order_relaxed);
-    char buf[200];
+    char buf[320];
     std::snprintf(buf, sizeof(buf), "submissions: %llu jobs in %llu queue submissions, %llu merged into an earlier one (BBHOST_SUBMIT_MERGE=%u), "
-                  "%llu fence-only", static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs),
+                  "%llu fence-only; %s; gathered (BBHOST_SUBMIT_GATHER=%u) %llu times, %.1f ms", static_cast<unsigned long long>(jobs), static_cast<unsigned long long>(subs),
                   static_cast<unsigned long long>(g_sub_jobs_merged.load(std::memory_order_relaxed)), g_submit_merge,
-                  static_cast<unsigned long long>(g_sub_fence_submits.load(std::memory_order_relaxed)));
+                  static_cast<unsigned long long>(g_sub_fence_submits.load(std::memory_order_relaxed)),
+                  slot_fences() ? "a fence each" : "no fence each (BBHOST_SLOT_FENCES=0)", g_submit_gather_us,
+                  static_cast<unsigned long long>(g_sub_gathers.load(std::memory_order_relaxed)),
+                  static_cast<double>(g_sub_gather_ns.load(std::memory_order_relaxed)) / 1e6);
     return buf;
 }
 
@@ -9240,7 +9312,16 @@ bool fence_wait_locked(int k, std::uint64_t& waited_us) {
     bool slow = false;
     std::uint64_t t1 = t0;
     for (;;) {
-        r = vkWaitForFences(g.device, 1, &sl.fence, VK_TRUE, fence_step_ns());
+        if (slot_fences()) {
+            r = vkWaitForFences(g.device, 1, &sl.fence, VK_TRUE, fence_step_ns());
+        } else {
+            const std::uint64_t need = sl.serial + 1;
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &g.timeline;
+            wi.pValues = &need;
+            r = vkWaitSemaphores(g.device, &wi, fence_step_ns());
+        }
         t1 = host_clock_monotonic_ns();
         secs = static_cast<double>(t1 - t0) / 1e9;
         if (r != VK_TIMEOUT) break;
@@ -9596,7 +9677,7 @@ void retire_slot_locked(int k) {
         present_reads_wait(sl.present_target);
         sl.present_target = 0;
     }
-    vkResetFences(g.device, 1, &sl.fence);
+    if (slot_fences()) vkResetFences(g.device, 1, &sl.fence);
     staged_rings_retired_locked(k);  // BBHOST_RINGS_STAGED=compare: its read-backs
     indirect_stats_retired_locked(sl.serial);
     indirect_clamp_retired_locked(sl.serial);
@@ -11470,7 +11551,7 @@ void submit_locked() {
         es.items = g.queued;
         es.wait = bind_sem;
         es.wait_stage = bind_stage;
-        es.fence = cur.fence;
+        es.fence = slot_fences() ? cur.fence : VK_NULL_HANDLE;
         es.serial = cur.serial;
         es.xfer = rings_xfer_cmd;
         es.ring_wait = rings_wait;
@@ -11483,7 +11564,7 @@ void submit_locked() {
         job.cmds[0] = si.pCommandBuffers[0];
         if (job.ncmds > 1) job.cmds[1] = si.pCommandBuffers[1];
         job.wait = bind_sem;
-        job.fence = cur.fence;
+        job.fence = slot_fences() ? cur.fence : VK_NULL_HANDLE;
         job.items = g.queued;
         job.serial = cur.serial;
         job.xfer = rings_xfer_cmd;
@@ -11501,7 +11582,7 @@ void submit_locked() {
         VkResult r;
         {
             slow_calls::Scope timed(kSubmitInPlaceSite);
-            r = vkQueueSubmit(g.queue, 1, &si, cur.fence);
+            r = vkQueueSubmit(g.queue, 1, &si, slot_fences() ? cur.fence : VK_NULL_HANDLE);
         }
         g_stream_submitted.store(cur.serial + 1, std::memory_order_release);
         if (r != VK_SUCCESS) {
@@ -11884,6 +11965,7 @@ std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wai
 void host_gpu_wait_submitted(std::uint64_t ticket) {
     if (!ticket) return;
     slow_calls::Scope timed(kPresenterTicketSite);  // ends after the lock is let go
+    const SubmitUrgent urgent;
     std::unique_lock<std::mutex> lk(g_sub_mu);
     if (ticket & kForeignTicket) {
         // A kForeignSubmit: once the recorder has replayed up to it and
@@ -11901,6 +11983,7 @@ void host_gpu_wait_work_submitted(std::uint64_t need) {
     // past it. Bounded, and over at a lost device, whose recording is dropped
     // and never submitted: the presenter must not sit here for good.
     slow_calls::Scope timed(kFrameSubmittedSite, 0, true);
+    const SubmitUrgent urgent;
     const std::uint64_t t0 = timed.start_ns();
     for (std::uint64_t spins = 0; stream_submitted_serial() < need; ++spins) {
         if (g_device_lost.load(std::memory_order_acquire)) return;
