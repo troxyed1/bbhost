@@ -24,6 +24,7 @@ constexpr int kJobs = 2;  // in flight
 
 struct Load {
     std::uint32_t groups = 0;
+    bool gated = false, made = false;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd[kJobs] = {};
@@ -69,7 +70,7 @@ bool make(std::uint32_t family, std::uint32_t index) {
     ci.layout = l.layout;
     const bool ok = vkCreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &ci, nullptr, &l.pipeline) == VK_SUCCESS;
     vkDestroyShaderModule(g.device, module, nullptr);
-    return ok && create_dev_buffer(l.sink, 64, true);
+    return ok && create_dev_buffer(l.sink, 64, false);  // (the video memory: a gated wave reads it all the time)
 }
 
 // Job `n` recorded and handed to its queue. Under the queue lock, as every
@@ -82,8 +83,8 @@ bool submit(std::uint64_t n, std::uint32_t turns) {
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
     struct Push {
         std::uint64_t sink;
-        std::uint32_t turns, pad;
-    } push{l.sink.address, turns, 0};
+        std::uint32_t turns, gated;
+    } push{l.sink.address, turns, l.gated ? 1u : 0u};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline);
     vkCmdPushConstants(cmd, l.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, l.groups, 1, 1);
@@ -160,6 +161,7 @@ void run() {
 bool steady_load_wanted() {
     static const std::uint32_t groups = steady_load::groups_of(std::getenv("BBHOST_STEADY_LOAD"));
     g_load.groups = groups;
+    g_load.gated = steady_load::gated_of(std::getenv("BBHOST_STEADY_WHEN"));
     return groups != 0;
 }
 
@@ -187,9 +189,20 @@ void steady_load_start(std::uint32_t family, std::uint32_t index) {
         return;
     }
     host_log("gpu: steady load on (BBHOST_STEADY_LOAD=%u, experimental): %u invocations of arithmetic kept on queue %u of compute family %u "
-             "beside the frames, at the lowest priority",
-             g_load.groups, g_load.groups * 64, index, family);
+             "%s, at the lowest priority",
+             g_load.groups, g_load.groups * 64, index, family,
+             g_load.gated ? "while a frame's upscaling runs (BBHOST_STEADY_WHEN=upscale)" : "beside the frames");
+    g_load.made = true;
     std::thread(run).detach();
+}
+
+// Written as the front end comes to it: at the start before the work ahead of
+// the upscaling has drained. The waves see it soon after, not at once, and
+// nothing depends on when.
+void steady_load_gate(VkCommandBuffer cmd, bool on) {
+    if (!g_load.made || !g_load.gated) return;
+    const std::uint32_t word = on ? 1 : 0;
+    vkCmdUpdateBuffer(cmd, g_load.sink.buffer, 4, 4, &word);
 }
 
 }  // namespace gpu

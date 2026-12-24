@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace steady_load {
 
@@ -38,6 +39,10 @@ inline std::uint32_t groups_of(const char* e) {
     if (end == e || *end || n <= 0) return 0;
     return static_cast<std::uint32_t>(std::min<long>(n, kMaxGroups));
 }
+
+// BBHOST_STEADY_WHEN=upscale: the arithmetic only while the frame's upscaling
+// is on the GPU, where the losses were; the waves then only read a word.
+inline bool gated_of(const char* e) { return e && !std::strcmp(e, "upscale"); }
 
 // The turns of the next job, from the last one's and how long it took: towards
 // kTargetMs, at most twice or half of the last (a job is shared with frames
@@ -56,4 +61,6 @@ bool steady_load_wanted();
 const char* steady_load_low_missing(VkPhysicalDevice phys, std::uint32_t family);
 // Once the device is made: its thread, jobs on queue `index` of `family`.
 void steady_load_start(std::uint32_t family, std::uint32_t index);
+// The upscaling begins or has ended in `cmd`, outside a pass (upscale_pass.cpp; BBHOST_STEADY_WHEN=upscale).
+void steady_load_gate(VkCommandBuffer cmd, bool on);
 }  // namespace gpu

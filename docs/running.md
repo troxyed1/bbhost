@@ -312,8 +312,10 @@ rate, and whether it helps a card is not known.
 light compute load on the GPU beside the frames, so that its load rises from
 that and not from nothing. An RX 9070 XT at -150 mV, which lost the device in
 under a minute, ran more than five with 256, at about a third of the frame
-rate, and lost it again with 1024: whether the load or the lower frame rate
-held it is not known.
+rate; 32 ran five minutes at about a fifth less, and lost it in seconds in a
+build without the progress markers. `BBHOST_STEADY_WHEN=upscale` runs that load
+only during a frame's upscaling, and `BBHOST_UPSCALE_MARKERS=1` keeps the
+upscaling's own progress markers on everywhere.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one

@@ -6180,7 +6180,7 @@ bool init_locked() {
         // AMD's FSR on an AMD card: its dispatches in pieces, or with progress markers, when asked for (host/fsr_dispatch.h).
         PFN_vkGetDeviceProcAddr procs = vkGetDeviceProcAddr;
         if (g.vendor_id == 0x1002)
-            procs = fsr_dispatch::hook(g.device, procs, fsr_dispatch::pieces_asked(), std::getenv("BBHOST_GPU_CHECKPOINTS") ? gpu_fsr_marker : nullptr);
+            procs = fsr_dispatch::hook(g.device, procs, fsr_dispatch::pieces_asked(), std::getenv("BBHOST_GPU_CHECKPOINTS") || std::getenv("BBHOST_UPSCALE_MARKERS") ? gpu_fsr_marker : nullptr);
         upscaler_attach(g.instance, g.phys, g.device, kSlots + 2, procs);
     }
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
@@ -8523,15 +8523,25 @@ void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index)
     g.cmd_checkpoint(cmd, reinterpret_cast<void*>(static_cast<std::uintptr_t>((static_cast<std::uint64_t>(kind) << 56) | index)));
 }
 
+namespace {
+// BBHOST_UPSCALE_MARKERS=1: the upscaling's own words everywhere, whatever the draws' window.
+bool upscale_markers_always() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_UPSCALE_MARKERS");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+}  // namespace
 void gpu_upscale_marker(VkCommandBuffer cmd, std::uint32_t frame, gpu_markers::UpscaleStep step) {
-    if (!g.cmd_buffer_marker || !markers_live()) return;
+    if (!g.cmd_buffer_marker || !(markers_live() || upscale_markers_always())) return;
     const std::uint32_t value = gpu_markers::upscale_word(frame, step);
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kUpscaleStarted, value);
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kUpscaleFinished, value);
 }
 
 void gpu_fsr_marker(VkCommandBuffer cmd, std::uint32_t seq) {
-    if (!g.cmd_buffer_marker || !markers_live()) return;
+    if (!g.cmd_buffer_marker || !(markers_live() || upscale_markers_always())) return;
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrStarted, seq);
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFsrFinished, seq);
 }

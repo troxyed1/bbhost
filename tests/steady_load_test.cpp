@@ -23,6 +23,7 @@ int main() {
     CHECK(groups_of("off") == 0);
     CHECK(groups_of("128x") == 0);
     CHECK(groups_of("128") == 128);
+    CHECK(!gated_of(nullptr) && !gated_of("") && gated_of("upscale"));
     CHECK(groups_of("999999") == kMaxGroups);
 
     // GPUs from very slow to very fast (ms a turn): within a fifth of the target in 20 jobs.

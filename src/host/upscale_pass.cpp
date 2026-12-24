@@ -78,6 +78,7 @@
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/fsr_dispatch.h"
+#include "host/steady_load.h"
 #include "host/upscaler.h"
 #include "host/view_block.h"
 #include "log.h"
@@ -2389,6 +2390,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     if (depth.managed_layout) rt_set_layout_locked(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     const VkImageLayout depth_layout = depth.managed_layout ? depth.layout : VK_IMAGE_LAYOUT_GENERAL;
     VkCommandBuffer cb = g_cmd();
+    steady_load_gate(cb, true);  // (host/steady_load.h; a frame given up on below leaves it open until the next)
     // The scene's and the depth's writes done before the bridge reads them.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -2582,6 +2584,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     else if (const float gain = check_motion(); gain > 0.0f) record_motion_check(cb, scene, gain);
     barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    steady_load_gate(cb, false);  // (behind the barrier: the upscaler has finished)
     // Sharpness: the sharpened picture goes on in its place.
     const float sharpness = test_view() ? 0.0f : sharpness_now();
     profile_begin_locked(&g_prof_sharpen);
