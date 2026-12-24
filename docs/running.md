@@ -298,6 +298,12 @@ the device in loading screens 5 times in 1,484 with them in video memory in
 November and in none of 1,870 with them in system memory, which costs it about
 3% of the frame rate where the GPU sets the pace. Releases since run with them
 in video memory, as every release up to v0.2.39 did.
+An overclocked or undervolted card can do it too: a setting that holds in
+other games may not hold in this one, so try the card at its defaults before
+anything else. bbhost keeps one wrong value from costing the whole session
+where it can: the game's compute shaders leave a loop after 262,144 turns,
+where a garbled count used to hold the GPU until the system reset it
+(`BBHOST_LOOP_GUARD=0` takes the bound away, another number sets it).
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one

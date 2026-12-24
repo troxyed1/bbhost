@@ -16,6 +16,7 @@
 #include "host/tex_update.h"
 #include "host/foreign_hooks.h"
 #include "host/fp_contract.h"
+#include "host/loop_guard.h"
 #include "host/draw_capture.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
@@ -7635,18 +7636,61 @@ const FpContract& fp_contract_mode() {
 }
 }  // namespace
 
+// ---- BBHOST_LOOP_GUARD: the game's compute shaders' loops bounded (host/loop_guard.h) ----
+namespace {
+std::atomic<std::uint64_t> g_lg_modules{0}, g_lg_loops{0}, g_lg_constant{0}, g_lg_unguarded{0};
+// The turns an invocation may make through them: unset the default, 0 no bound, else the number itself.
+std::uint32_t loop_guard_budget() {
+    static const std::uint32_t budget = [] {
+        const char* e = std::getenv("BBHOST_LOOP_GUARD");
+        const std::uint32_t b = e && *e ? static_cast<std::uint32_t>(std::min<unsigned long long>(std::strtoull(e, nullptr, 10), 0x7fffffffull))
+                                        : loop_guard::kDefaultBudget;
+        if (b) host_log("gpu: the game's compute shaders leave their loops after %u turns an invocation (BBHOST_LOOP_GUARD=0: never)", b);
+        else host_log("gpu: the game's compute shaders run their loops for as long as memory says (BBHOST_LOOP_GUARD=0)");
+        return b;
+    }();
+    return budget;
+}
+}  // namespace
+
 const std::vector<std::uint32_t>& driver_words(const std::vector<std::uint32_t>& spirv, std::vector<std::uint32_t>& own, bool compute) {
+    const std::vector<std::uint32_t>* words = &spirv;
     const FpContract& mode = fp_contract_mode();
-    if (!mode.pixel && !mode.compute) return spirv;
-    const fp_contract::Module m = fp_contract::look(spirv.data(), spirv.size());
-    if (!fp_contract::may(m, mode.pixel, mode.compute && compute)) {
-        if (mode.pixel && m.ok && m.model == fp_contract::kModelFragment && m.writes_depth) g_fp_depth.fetch_add(1, std::memory_order_relaxed);
-        return spirv;
+    if (mode.pixel || mode.compute) {
+        const fp_contract::Module m = fp_contract::look(spirv.data(), spirv.size());
+        if (fp_contract::may(m, mode.pixel, mode.compute && compute)) {
+            fp_contract::strip(spirv, own);
+            (m.model == fp_contract::kModelCompute ? g_fp_compute : g_fp_pixel).fetch_add(1, std::memory_order_relaxed);
+            g_fp_marks.fetch_add(m.marks, std::memory_order_relaxed);
+            words = &own;
+        } else if (mode.pixel && m.ok && m.model == fp_contract::kModelFragment && m.writes_depth) {
+            g_fp_depth.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    fp_contract::strip(spirv, own);
-    (m.model == fp_contract::kModelCompute ? g_fp_compute : g_fp_pixel).fetch_add(1, std::memory_order_relaxed);
-    g_fp_marks.fetch_add(m.marks, std::memory_order_relaxed);
-    return own;
+    if (compute && loop_guard_budget()) {
+        std::vector<std::uint32_t> guarded;
+        const loop_guard::Result r = loop_guard::apply(*words, loop_guard_budget(), guarded);
+        g_lg_loops.fetch_add(r.guarded, std::memory_order_relaxed);
+        g_lg_constant.fetch_add(r.constant, std::memory_order_relaxed);
+        g_lg_unguarded.fetch_add(r.unguarded, std::memory_order_relaxed);
+        if (r.changed) {
+            g_lg_modules.fetch_add(1, std::memory_order_relaxed);
+            own = std::move(guarded);
+            words = &own;
+        }
+    }
+    return *words;
+}
+
+std::string loop_guard_report() {
+    if (!loop_guard_budget()) return {};
+    char b[256];
+    std::snprintf(b, sizeof(b),
+                  "gpu: loops bounded in %llu compute modules (BBHOST_LOOP_GUARD): %llu; %llu with constant bounds left alone, %llu with no exit "
+                  "every turn passes left unbounded",
+                  static_cast<unsigned long long>(g_lg_modules.load()), static_cast<unsigned long long>(g_lg_loops.load()),
+                  static_cast<unsigned long long>(g_lg_constant.load()), static_cast<unsigned long long>(g_lg_unguarded.load()));
+    return b;
 }
 
 std::string fp_contract_report() {
@@ -7760,6 +7804,7 @@ std::uint64_t compute_optimized_built() { return g_cs_opt.built.load(std::memory
 
 void compute_optimize_report() {
     if (const std::string l = fp_contract_report(); !l.empty()) host_log("%s", l.c_str());
+    if (const std::string l = loop_guard_report(); !l.empty()) host_log("%s", l.c_str());
     if (cs_optimize_mode() != CsOptimize::kBackground) return;
     std::string slowest;
     std::size_t waiting = 0;
