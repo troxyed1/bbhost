@@ -1748,6 +1748,11 @@ if(UNIX)
   add_executable(query_block_test tests/query_block_test.cpp)
   target_include_directories(query_block_test PRIVATE src)
   add_test(NAME query_block_test COMMAND query_block_test)
+
+  # The host's walk of a recording's occlusion items (tests/occlusion_count_test.cpp).
+  add_executable(occlusion_count_test tests/occlusion_count_test.cpp)
+  target_include_directories(occlusion_count_test PRIVATE src)
+  add_test(NAME occlusion_count_test COMMAND occlusion_count_test)
   # Labels written by the host once their submission has run, a counter for the GPU (tests/label_landing_test.cpp).
   add_executable(label_landing_test tests/label_landing_test.cpp src/core/portable.cpp)
   target_include_directories(label_landing_test PRIVATE src include)
