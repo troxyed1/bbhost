@@ -111,15 +111,19 @@ the culling tests are drawn in one pass (`BBHOST_OCCLUSION_LANDED=0`: written
 by the GPU, as where the labels are GPU fills; `=compare`: written by the GPU
 and checked against what the host would write). The thread waits in the
 driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
-through that wait; there the labels are still GPU fills at the end of their
-submission's command buffer unless `BBHOST_LABEL_LANDING=1` (`=0` keeps the
-fills anywhere). Measured on Windows on the Radeon 8060S (AMD's driver,
+through that wait; there, but with AMD's own driver, the labels are still GPU
+fills at the end of their submission's command buffer unless
+`BBHOST_LABEL_LANDING=1` (`=0` keeps the fills anywhere). Measured on Windows on the Radeon 8060S (AMD's driver,
 2026-10-29, the run commit on, the GPU the limit at 640x360): fills 200.0
 and 200.8 fps, landed with the thread polling 199.6 and 200.9, waiting in
 the driver (`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver)
 201.2 and 201.0; 2.5 million writes from 146,000 submissions in a 100-s
 run, landed 5.4-5.6 ms after the submit (p99 7.4 ms), none into a reused
-command buffer, the frame pacing the same. A label meant for a command buffer the game has begun
+command buffer, the frame pacing the same. And on a desktop Radeon with AMD's
+driver (2026-12-25, 2560x1440, FSR 4 Quality, one spot at a 60 fps cap): the
+GPU 24.7 and 24.9% busy with the fills, 23.9 and 24.0% landed, with some 2,200
+transfers in 600 batches a 300-flip window against 10,500 in 8,300 and the same
+share of the pairs occluded (88.6%). A label meant for a command buffer the game has begun
 writing again since the label's submission - YEBIS cycles two command buffers
 and reuses one without waiting for the GPU, so a GPU running behind lands the
 old round's fences on the new round's packets - is counted and not written:

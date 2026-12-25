@@ -18,17 +18,21 @@ namespace label_landing {
 namespace {
 
 // BBHOST_LABEL_LANDING: 1 lands, 0 keeps the GPU fills. By default it lands,
-// but on Windows, where the thread polls (below) and no Windows machine has
-// measured that yet.
-const bool g_on = [] {
+// but on Windows, where the thread polls (below), only with AMD's own driver:
+// the renderer says so once it knows the driver (driver_default). No other
+// driver has been measured there.
+const int g_on_wanted = [] {
     const char* e = std::getenv("BBHOST_LABEL_LANDING");
-    if (e && e[0]) return e[0] == '1';
+    return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
+}();
+std::atomic<bool> g_on{[] {
+    if (g_on_wanted >= 0) return g_on_wanted == 1;
 #if defined(_WIN32)
     return false;
 #else
     return true;
 #endif
-}();
+}()};
 
 // BBHOST_LABEL_WAIT=block|poll: how the thread waits for the GPU. Block (the
 // driver's wait on the timeline, also for a submission not yet in the queue:
@@ -322,7 +326,13 @@ void thread_main() {
 
 }  // namespace
 
-bool on() { return g_on; }
+bool on() { return g_on.load(std::memory_order_relaxed); }
+
+void driver_default([[maybe_unused]] bool amd_own) {
+#if defined(_WIN32)
+    if (g_on_wanted < 0) g_on.store(amd_own, std::memory_order_relaxed);
+#endif
+}
 bool waits_block() { return g_block; }
 void set_before_land(void (*f)(std::uint64_t completed)) {
     for (auto& h : g_before_land) {
@@ -409,7 +419,7 @@ bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout) {
 }
 
 std::string report() {
-    if (!g_on) return "labels written by the GPU as fills at the end of their command buffer (BBHOST_LABEL_LANDING=1: by the host once it has run)";
+    if (!on()) return "labels written by the GPU as fills at the end of their command buffer (BBHOST_LABEL_LANDING=1: by the host once it has run)";
     std::lock_guard<std::mutex> lk(g_mu);
     std::uint64_t total = 0;
     for (const std::uint64_t n : g_ages) total += n;
