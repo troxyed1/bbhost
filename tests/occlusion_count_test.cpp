@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -19,8 +23,17 @@ void check_that(bool ok, const char* what, int line) {
 #define CHECK(x) check_that((x), #x, __LINE__)
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace occlusion_count;
+    // The shader's own figure for a draw not measured: compare mode wants the same total from both.
+    {
+        std::ifstream in(argc > 1 ? argv[1] : "");
+        const std::string shader((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string name = "const uint64_t kUnmeasured = ";
+        const std::size_t at = shader.find(name);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) CHECK(std::strtoull(shader.c_str() + at + name.size(), nullptr, 0) == kUnmeasured);
+    }
     // Begin, a query, end: hidden (0), then 7 samples, then one never answered.
     {
         Totals t;

@@ -19,7 +19,7 @@ struct Item {
 };
 enum : std::uint32_t { kItemQuery = 0, kItemUnmeasured = 1, kItemDump = 2, kItemPredicate = 3, kItemDumpHeld = 4 };
 
-inline constexpr std::uint64_t kUnmeasured = 0x2fffffff;  // what a draw not measured adds: plainly visible
+inline constexpr std::uint64_t kUnmeasured = 0x2ffffff;  // what a draw not measured adds: plainly visible (the shader's kUnmeasured)
 
 struct Totals {
     std::uint64_t total = 0;  // T, at the last dump
