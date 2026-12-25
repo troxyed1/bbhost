@@ -60,26 +60,32 @@ void main() {
             const vec3 sn = max(at(scene, g, in_lim).rgb, vec3(0.0));
             const vec3 L = vec3(0.2126, 0.7152, 0.0722);
             const float added = dot(max(sn - max(at(before_particles, g, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
-            // Only what this render pixel gained beyond the ring two pixels
-            // out (taa_resolve.comp's step 5): a fleck stands out of it, a fog
-            // or a haze adds about as much everywhere.
-            float ring = 0.0;
-            for (int k8 = 0; k8 < 8; ++k8) {
-                const ivec2 o = ivec2(k8 < 3 ? -2 : k8 < 5 ? 0 : 2, k8 == 0 || k8 == 3 || k8 == 5 ? -2 : k8 == 2 || k8 == 4 || k8 == 7 ? 2 : 0);
-                const vec3 sq = max(at(scene, g + o, in_lim).rgb, vec3(0.0));
-                ring += dot(max(sq - max(at(before_particles, g + o, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+            // No light added here, as over most of a frame: what it gained beyond
+            // the ring's mean is 0 whatever the ring holds, so the ring is not read.
+            if (added > 0.0) {
+                // Only what this render pixel gained beyond the ring two pixels
+                // out (taa_resolve.comp's step 5): a fleck stands out of it, a fog
+                // or a haze adds about as much everywhere.
+                float ring = 0.0;
+                for (int k8 = 0; k8 < 8; ++k8) {
+                    const ivec2 o = ivec2(k8 < 3 ? -2 : k8 < 5 ? 0 : 2, k8 == 0 || k8 == 3 || k8 == 5 ? -2 : k8 == 2 || k8 == 4 || k8 == 7 ? 2 : 0);
+                    const vec3 sq = max(at(scene, g + o, in_lim).rgb, vec3(0.0));
+                    ring += dot(max(sq - max(at(before_particles, g + o, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+                }
+                k = lost * clamp(2.0 * max(added - ring / 8.0, 0.0) / max(dot(sn, L), 0.0001), 0.0, 1.0);
             }
-            k = lost * clamp(2.0 * max(added - ring / 8.0, 0.0) / max(dot(sn, L), 0.0001), 0.0, 1.0);
         }
     }
     if (ts - tm(c.rgb) > 0.02) {
-        float m = 0.0;
-        for (int y = -1; y <= 1; ++y)
-            for (int x = -1; x <= 1; ++x) m = max(m, tm(at(picture, p + ivec2(x, y), out_lim).rgb));
-        const float n = smoothstep(0.02, 0.12, ts - m);
-        if (n > 0.0) {
-            const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
-            k = max(k, n * clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0));
+        // The glow first: where the game drew none (most of a frame) the dot
+        // gets nothing, and the picture's 3x3 is not read.
+        const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
+        const float lit = clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0);
+        if (lit > 0.0) {
+            float m = 0.0;
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) m = max(m, tm(at(picture, p + ivec2(x, y), out_lim).rgb));
+            k = max(k, smoothstep(0.02, 0.12, ts - m) * lit);
         }
     }
     if (k > 0.0) c.rgb = mix(c.rgb, max(s, vec3(0.0)), k);
