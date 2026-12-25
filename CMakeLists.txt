@@ -1570,6 +1570,12 @@ if(UNIX)
   bbhost_decomp_test(sfx_ribbons SOURCES src/core/write_watch.cpp)
   bbhost_decomp_test(sfx_step_gate SOURCES src/decomp/sfx/node_update.cpp src/decomp/sfx/node_emit.cpp)
   bbhost_decomp_test(sfx_node_update SOURCES src/decomp/sfx/node_emit.cpp)
+  # The turn away from a wall at every frame rate, in our step alone: no eboot.
+  add_executable(follow_camera_wall_test tests/decomp/follow_camera_wall_test.cpp src/decomp/camera/follow_camera.cpp
+                 src/engine/mouse_camera_stubs.cpp)
+  target_include_directories(follow_camera_wall_test PRIVATE src include tests)
+  target_compile_options(follow_camera_wall_test PRIVATE -fno-stack-protector -ffp-contract=off)
+  add_test(NAME follow_camera_wall_test COMMAND follow_camera_wall_test)
   bbhost_decomp_test(sfx_node_emit)
   bbhost_decomp_test(sfx_emission_clock SOURCES src/decomp/sfx/node_emit.cpp)
   bbhost_decomp_test(sfx_classes)

@@ -36,7 +36,8 @@
 // are for - 60 with FPS++, whose values the 60 FPS++ sites store, 30 with
 // Original, the game's own - and the LockCamParam blend +0x330, which neither
 // changes, from a 30 fps one (frame_rate_step.h; Kyo's 1.3 lists and
-// yogesh1239's AI/Camera fix do the same in caves). The distance and
+// yogesh1239's AI/Camera fix do the same in caves). The turn away from a wall
+// is an angle a frame, and is kept as one a 30 fps frame. The distance and
 // chase-rate eases are constants the frame-rate code writes every frame. At
 // the game's own 30 and in a compare run nothing is converted: the step is the
 // game's to the bit - and with Original at a frame of 1/30 s, every weight is
@@ -536,7 +537,9 @@ struct Step {
     // 30 with the game's own (frame_rate_step.h) - for the per-frame weights;
     // 0: the game's own arithmetic (30, or a compare run).
     float frames = 0.0f;
-    // The same for the chase of the character - its position, the wanted point,
+    // The same in 30 fps frames, for what neither tuning changes; 0 as above.
+    float frames30 = 0.0f;
+    // `frames` for the chase of the character - its position, the wanted point,
     // the camera's point and its distance - which the Camera chase setting runs
     // two or four times as fast (frame_rate_step::g_camera_chase): `frames`
     // times that, a whole frame times that at the game's own 30.
@@ -1264,6 +1267,12 @@ float escape_rate(const FollowCam& cam, float fraction) {
 // set when neither probe hits; dropped by the stick, an auto turn, lock-on or
 // a reset) holds, the correction turns the view: at most +0x2b0 a second,
 // fading by +0x2b4 a frame when no single probe hits, nothing under a degree.
+// The correction is an angle a frame, and so are its start (the first frame's
+// share of the rate, which the degree is held against), the degree and the
+// fade: at a converted rate it is kept as the angle of a 30 fps frame, starts
+// with that frame's whole share, grows and fades by this frame's length, and
+// this frame turns its share of it. Held against the degree as it was, a
+// turn at 120 fps was dropped unless it was over 120 degrees a second.
 // The wall-tested point turns about origin a, the wanted point follows at
 // the wanted distance, the yaw turns, and the wanted point goes along the
 // angles again.
@@ -1280,6 +1289,8 @@ void steer_around_walls(FollowCam& cam, const Step& step, void* world) {
     }
     if (cam.input_was_active || cam.auto_turn || cam.lock_on || cam.reset_request) cam.wall_escape = 0;
     bool one_side = false;
+    const float frames = step.frames30 > 0.0f ? step.frames30 : 1.0f;     // this frame in the game's frames
+    const float game_dt = step.frames30 > 0.0f ? 1.0f / 30.0f : step.dt;  // and one of those
     if (world) {
         const Vec ahead = normalize4(xyz(cam.wanted_tested - cam.origin_a));
         const float back = cam.probe_offset / game_tanf(cam.probe_angle);
@@ -1306,13 +1317,13 @@ void steer_around_walls(FollowCam& cam, const Step& step, void* world) {
                     cam.yaw_correction = 0.0f;
                     correction = 0.0f;
                 }
-                correction = correction - escape_rate(cam, fraction_a) * step.dt;
+                correction = correction - escape_rate(cam, fraction_a) * game_dt * (correction == 0.0f ? 1.0f : frames);
             } else {
                 if (0.0f > correction) {
                     cam.yaw_correction = 0.0f;
                     correction = 0.0f;
                 }
-                correction = correction + escape_rate(cam, fraction_b) * step.dt;
+                correction = correction + escape_rate(cam, fraction_b) * game_dt * (correction == 0.0f ? 1.0f : frames);
             }
             if (!step.hold.wall_turn) cam.yaw_correction = correction;
             one_side = true;
@@ -1322,18 +1333,19 @@ void steer_around_walls(FollowCam& cam, const Step& step, void* world) {
         cam.escape_turn = 0.0f;
         cam.yaw_correction = 0.0f;
     } else if (cam.yaw_correction != 0.0f) {
-        const float scaled = (one_side ? 1.0f : cam.escape_decay) * cam.yaw_correction;
-        const float limit = step.dt * cam.escape_max_rate;
-        float turn = -limit > scaled ? -limit : min_ss(limit, scaled);
-        if (__builtin_fabsf(turn) < kOneDegree) turn = 0.0f;
-        cam.yaw_correction = turn;
+        const float scaled = (one_side ? 1.0f : frame_rate_step::keep(cam.escape_decay, step.frames30)) * cam.yaw_correction;
+        const float limit = game_dt * cam.escape_max_rate;
+        float correction = -limit > scaled ? -limit : min_ss(limit, scaled);
+        if (__builtin_fabsf(correction) < kOneDegree) correction = 0.0f;
+        cam.yaw_correction = correction;
+        const float turn = correction * frames;
         const float turn_sin = game_sin(turn), turn_cos = game_cos(turn);
         const Matrix rotation = rotation_y(turn_sin, turn_cos);
         cam.wanted_tested = cam.origin_a + rows_dot(rotation, cam.wanted_tested - cam.origin_a);
         const Vec out = cam.wanted_tested - cam.orbit_reference;
         const float out_length = length3(out)[0];
         cam.wanted = cam.orbit_reference + out * _mm_set1_ps(out_length > 1e-5f ? cam.wanted_distance / out_length : 1.0f);
-        cam.yaw = cam.yaw - cam.yaw_correction;
+        cam.yaw = cam.yaw - turn;
         look_along_angles(cam);
     }
     pick_chase_rates(cam, one_side);
@@ -1613,6 +1625,7 @@ void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames
     step.dt = dt;
     step.dt4 = _mm_set1_ps(dt);
     step.frames = frames;
+    step.frames30 = frames30;
     step.chase_frames = chase > 1 ? (frames > 0.0f ? frames : 1.0f) * static_cast<float>(chase) : frames;
     step.world = world;
     step.hold = held_turns();
